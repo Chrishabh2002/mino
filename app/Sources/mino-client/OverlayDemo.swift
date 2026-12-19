@@ -3,7 +3,7 @@ import MinoClient
 import MinoCore
 import SwiftUI
 
-/// `mino-client overlay-demo [--state listening|thinking|working|waiting|paused|error|done|all] [--seconds N] [--sheet]
+/// `mino-client overlay-demo [--state listening|thinking|working|waiting|paused|error|done|nap|music|all] [--seconds N] [--sheet]
 ///                   [--theme light|dark] [--frame-file PATH]`
 ///
 /// Shows the real overlay over its own stage window (so screenshots contain
@@ -71,6 +71,10 @@ enum OverlayDemo {
         switch state {
         case "listening":
             at(0.6) { m.setLabel("Listening"); m.transcript("search for Je") }
+        case "nap":  // asleep, then the bubble pops and it wakes
+            at(1.5) { m.skipQuiet(to: 41) }
+        case "music":
+            at(1.5) { m.skipQuiet(to: 55) }
         case "thinking":
             at(0.6) { m.setLabel("Thinking"); m.say("search for Jev") }
         case "working":

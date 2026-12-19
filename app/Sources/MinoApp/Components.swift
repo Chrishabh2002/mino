@@ -5,15 +5,10 @@ import SwiftUI
 typealias P = Theme.Palette
 typealias T = Theme.Typography
 
-/// The Drop as a brand mark.
+/// The logo as a small mark inside the app: the napping drop.
 struct DropMark: View {
     var size: CGFloat = 16
-    var body: some View {
-        DropShape().fill(Theme.Gradient.body(for: .idle))
-            .overlay(DropShape().stroke(.white.opacity(0.9), lineWidth: 1))
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
-    }
+    var body: some View { LogoMark(size: size) }
 }
 
 struct Keycap: View {
@@ -131,8 +126,8 @@ struct PrimaryButton: ButtonStyle {
             .padding(.horizontal, 12)
             .frame(height: 28)
             .background(RoundedRectangle(cornerRadius: Theme.Radius.button)
-                .fill(LinearGradient(colors: [P.canopyHi, configuration.isPressed ? P.canopyDeep : P.canopy], startPoint: .top, endPoint: .bottom)))
-            .shadow(color: P.canopy.opacity(0.35), radius: 4, y: 2)
+                .fill(configuration.isPressed ? P.actionDeep : P.action))
+            .shadow(color: P.action.opacity(0.3), radius: 4, y: 2)
     }
 }
 

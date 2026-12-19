@@ -43,7 +43,7 @@ enum Shots {
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.popover))
                 .overlay(RoundedRectangle(cornerRadius: Theme.Radius.popover).stroke(P.hairline, lineWidth: 0.5)))
             let size = host.fittingSize
-            w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            w = SharpWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
             w.isOpaque = false
             w.backgroundColor = .clear
             w.contentView = host
@@ -71,6 +71,18 @@ enum Shots {
                 try? String(w.windowNumber).write(toFile: argv[i + 1], atomically: true, encoding: .utf8)
             }
             print("window \(w.windowNumber) \(s)")
+            // The window's own drawing at 2x, without Screen Recording.
+            if let i = argv.firstIndex(of: "--png"), i + 1 < argv.count, let v = w.contentView,
+                let rep = NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width * 2), pixelsHigh: Int(v.bounds.height * 2),
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+            {
+                rep.size = v.bounds.size
+                v.cacheDisplay(in: v.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: argv[i + 1]))
+                exit(0)
+            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { exit(0) }
         app.run()
@@ -79,7 +91,9 @@ enum Shots {
     /// Sample tasks shaped like the design mock. Never saved to disk.
     static func sample() -> AppState {
         let s = AppState.shared
-        s.keyIsSaved = { _ in true }  // the sample has a working model: no Keychain read, no offer
+        s.provider = "OpenRouter"  // the sample has a working model: no offer
+        s.model = "anthropic/claude-haiku-5.5"
+        s.keyIsSaved = { _ in true }  // and no Keychain read
         s.chatgptSignIn = .missing  // and the Codex CLI is never run for a shot
         s.status = .connected
         s.label = .waiting
@@ -113,6 +127,11 @@ enum Shots {
         s.tasks = [current, t1, t2, t3, t4]
         return s
     }
+}
+
+/// Draws its content at 2x on any display, for `--png`.
+private final class SharpWindow: NSWindow {
+    override var backingScaleFactor: CGFloat { 2 }
 }
 
 struct VisualEffect: NSViewRepresentable {

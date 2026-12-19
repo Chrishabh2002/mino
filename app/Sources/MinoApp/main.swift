@@ -463,25 +463,38 @@ enum AppWindows {
     }
 }
 
-/// Menu-bar icon: template outline, with an orange dot during tasks or microphone capture.
+/// Menu-bar icon: the drop, asleep and in the menu bar's own colour at rest;
+/// awake and sky blue during a task or while the microphone is open.
 enum StatusIcon {
     static func image(running: Bool) -> NSImage {
-        let size = NSSize(width: 18, height: 18)
-        let img = NSImage(size: size, flipped: true) { _ in
-            let k: CGFloat = 14 / 28
-            let p = NSBezierPath()
-            func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: 2 + x * k, y: 2 + y * k) }
-            p.move(to: pt(3, 3))
-            p.line(to: pt(18.43, 7.34))
-            p.appendArc(withCenter: pt(16, 16), radius: 9 * k, startAngle: atan2(7.34 - 16, 18.43 - 16) * 180 / .pi,
-                        endAngle: atan2(18.43 - 16, 7.34 - 16) * 180 / .pi, clockwise: false)
-            p.close()
-            p.lineWidth = 1.4
-            NSColor.black.setStroke()
-            p.stroke()
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            // The drop's 28 pt box, scaled so it fills the 18 pt icon.
+            let k: CGFloat = 0.69, off: CGFloat = -0.9
+            let box = CGRect(x: off, y: off, width: 28 * k, height: 28 * k)
+            let drop = NSBezierPath(cgPath: DropShape().path(in: box).cgPath)
             if running {
-                NSColor(srgbRed: 1, green: 0.384, blue: 0.2, alpha: 1).setFill()
-                NSBezierPath(ovalIn: NSRect(x: 13, y: 13, width: 4, height: 4)).fill()
+                NSGradient(starting: NSColor(hex: 0x4FC6FF), ending: NSColor(hex: 0x1B7BF5))?.draw(in: drop, angle: 90)
+            } else {
+                NSColor.black.setFill()
+                drop.fill()
+                NSGraphicsContext.current?.compositingOperation = .destinationOut  // the face is cut out
+            }
+            let ink = running ? NSColor.white : NSColor.black
+            ink.setFill()
+            ink.setStroke()
+            for x in [12.2, 18.4] as [CGFloat] {
+                if running {
+                    NSBezierPath(roundedRect: NSRect(x: off + (x - 1.3) * k, y: off + 11.6 * k, width: 2.6 * k, height: 6 * k),
+                                 xRadius: 1.3 * k, yRadius: 1.3 * k).fill()
+                } else {
+                    let lid = NSBezierPath()
+                    func p(_ dx: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: off + (x + dx) * k, y: off + y * k) }
+                    lid.move(to: p(-2, 14.2))
+                    lid.curve(to: p(2, 14.2), controlPoint1: p(-1.2, 16.6), controlPoint2: p(1.2, 16.6))
+                    lid.lineWidth = 1.2
+                    lid.lineCapStyle = .round
+                    lid.stroke()
+                }
             }
             return true
         }

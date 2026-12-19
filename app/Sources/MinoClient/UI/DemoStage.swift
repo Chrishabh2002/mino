@@ -57,54 +57,98 @@ public final class DemoCard: ObservableObject {
     public init() {}
 }
 
+/// A risky step waiting for the user: the stage, the amber companion on the
+/// Search button and the countdown pill. A still picture for the README.
+public struct ConfirmSceneView: View {
+    let card = DemoCard()
+    public init() { card.query = "Jev" }
+    public var body: some View {
+        ZStack(alignment: .topLeading) {
+            DemoStageView(card: card)
+            BuddyView(state: .waiting).position(x: 316 - 3 + 14, y: 152 - 3 + 14)
+            ConfirmPill(summary: "Press Search", remaining: 30, total: 30, onApprove: { _ in }, onCancel: {})
+                .environment(\.colorScheme, .light)
+                .position(x: 329, y: 152 + 13 + Theme.Buddy.pillGap + 17)
+        }
+        .frame(width: 600, height: 360)
+    }
+}
+
 /// Every buddy state side by side, with its pill, like the design strip.
 public struct BuddySheetView: View {
-    public init() {}
-    let states: [(BuddyState, String, String)] = [
-        (.idle, "Idle", "Follows your cursor"),
-        (.listening, "Listening", "Rings follow your voice"),
-        (.thinking, "Thinking", "A light shimmer"),
-        (.working, "Working", "Flies, leaves a trail"),
-        (.paused, "Paused", "Amber and still"),
-        (.error, "Can't find Search", "One shake, plain words"),
-        (.done, "Done", "Landed, verified"),
+    /// A fixed moment, for a still picture; nil runs live.
+    let moment: Double?
+    public init(moment: Double? = nil) { self.moment = moment }
+
+    struct Tile { let state: BuddyState; var mood: BuddyMood = .awake; let title, note: String; var pill: String? }
+    static let rows: [[Tile]] = [
+        [
+            Tile(state: .listening, title: "Listening", note: "Smiles and nods along", pill: "Listening"),
+            Tile(state: .thinking, title: "Thinking", note: "Looks up, shimmers", pill: "Thinking"),
+            Tile(state: .working, title: "Working", note: "Flies, leaves a trail", pill: "Working"),
+            Tile(state: .done, title: "Done", note: "Landed, verified", pill: "Done"),
+        ],
+        [
+            Tile(state: .idle, title: "Idle", note: "Follows your cursor"),
+            Tile(state: .idle, mood: .asleep(30.9), title: "Napping", note: "When it stays quiet"),
+            Tile(state: .idle, mood: .woken(0.14), title: "Waking up", note: "The bubble pops"),
+            Tile(state: .idle, mood: .music(3), title: "Music", note: "Between naps"),
+        ],
+        [
+            Tile(state: .waiting, title: "Waiting", note: "Asks you first", pill: "Waiting for you"),
+            Tile(state: .paused, title: "Paused", note: "Amber and still", pill: "Paused"),
+            Tile(state: .error, title: "Error", note: "One shake, plain words", pill: "Can't find it"),
+        ],
     ]
 
     public var body: some View {
-        TimelineView(.animation) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 12) {
-                ForEach(states, id: \.0) { s in
-                    VStack(spacing: 0) {
-                        ZStack {
-                            Theme.Palette.surfaceSunken
-                            VStack(spacing: 14) {
-                                BuddyView(state: s.0, micLevel: 0.45 + 0.35 * sin(t * 5), time: t, breath: 0)
-                                    .scaleEffect(1.6)
-                                    .frame(width: 48, height: 48)
-                                if s.0 != .idle {
-                                    LabelPill(state: s.0, text: s.1, time: t, onStop: {})
-                                } else {
-                                    Color.clear.frame(height: 26)
-                                }
-                            }
-                        }
-                        .frame(height: 120)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(s.0 == .error ? "Error" : s.1).font(Theme.Typography.headline).foregroundStyle(Theme.Palette.ink)
-                            Text(s.2).font(Theme.Typography.callout).foregroundStyle(Theme.Palette.ink2)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .topLeading)
-                        .padding(10)
-                    }
-                    .frame(width: 150)
-                    .background(Theme.Palette.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
-                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).stroke(Theme.Palette.hairline, lineWidth: 0.5))
+        if let moment {
+            sheet(moment)
+        } else {
+            TimelineView(.animation) { sheet($0.date.timeIntervalSinceReferenceDate) }
+        }
+    }
+
+    func sheet(_ t: Double) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Self.rows.indices, id: \.self) { r in
+                HStack(spacing: 12) {
+                    ForEach(Self.rows[r], id: \.title) { tile($0, t) }
                 }
             }
-            .padding(16)
-            .background(Theme.Palette.surfaceSunken)
         }
+        .frame(width: 708)
+        .padding(16)
+        .background(Theme.Palette.surfaceSunken)
+    }
+
+    func tile(_ s: Tile, _ t: Double) -> some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Theme.Palette.surfaceSunken
+                VStack(spacing: 14) {
+                    BuddyView(state: s.state, micLevel: 0.45 + 0.35 * sin(t * 5), time: t, mood: s.mood)
+                        .scaleEffect(1.8)
+                        .frame(width: 48, height: 48)
+                        .offset(y: s.pill == nil ? 18 : 0)
+                    if let pill = s.pill {
+                        LabelPill(state: s.state, text: pill, time: t, onStop: {})
+                    } else {
+                        Color.clear.frame(height: 26)
+                    }
+                }
+            }
+            .frame(height: 124)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(s.title).font(Theme.Typography.headline).foregroundStyle(Theme.Palette.ink)
+                Text(s.note).font(Theme.Typography.callout).foregroundStyle(Theme.Palette.ink2)
+            }
+            .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .topLeading)
+            .padding(10)
+        }
+        .frame(maxWidth: .infinity)
+        .background(Theme.Palette.surface)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).stroke(Theme.Palette.hairline, lineWidth: 0.5))
     }
 }

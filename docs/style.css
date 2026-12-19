@@ -5,11 +5,11 @@
   --ink: #16171b;
   --muted: #5d6069;
   --line: #e7e4df;
-  --accent: #ec5a2c;
+  --accent: #1268d3;
   --accent-ink: #ffffff;
   --code-bg: #16171b;
   --code-ink: #f2f1ee;
-  --mark: #fff1ea;
+  --mark: #eaf4ff;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -19,17 +19,17 @@
     --ink: #eeedea;
     --muted: #a3a5ad;
     --line: #2a2c32;
-    --accent: #ff7a45;
+    --accent: #5cbbff;
     --accent-ink: #16171b;
     --code-bg: #0b0c0e;
     --code-ink: #eeedea;
-    --mark: #2a1a13;
+    --mark: #12243a;
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
   --bg: #111215; --surface: #17181c; --ink: #eeedea; --muted: #a3a5ad; --line: #2a2c32;
-  --accent: #ff7a45; --accent-ink: #16171b; --code-bg: #0b0c0e; --code-ink: #eeedea; --mark: #2a1a13;
+  --accent: #5cbbff; --accent-ink: #16171b; --code-bg: #0b0c0e; --code-ink: #eeedea; --mark: #12243a;
   color-scheme: dark;
 }
 
@@ -69,7 +69,8 @@ nav a:hover, nav a[aria-current="page"] { color: var(--ink); }
 }
 
 /* hero */
-.hero { text-align: center; padding: 72px 0 40px; }
+.hero { text-align: center; padding: 48px 16px 40px; }
+.hero-mark { width: 132px; height: 132px; margin: 0 auto 12px; }
 .hero h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.08; letter-spacing: -0.025em; margin: 0 auto 16px; max-width: 15ch; }
 .hero .lede { font-size: clamp(17px, 2.4vw, 20px); color: var(--muted); margin: 0 auto 28px; max-width: 34em; }
 .btn {

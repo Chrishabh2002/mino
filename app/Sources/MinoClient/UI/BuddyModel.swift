@@ -16,6 +16,7 @@ public final class BuddyModel: ObservableObject {
         public var trail: [TrailDot] = []
         public var shake: CGFloat = 0
         public var time: Double = 0
+        public var mood: BuddyMood = .awake
     }
 
     public struct TrailDot: Equatable, Identifiable {
@@ -117,6 +118,8 @@ public final class BuddyModel: ObservableObject {
     var errorStart: Double?
     var stateReset: Double?
     var rawLevel: Double = 0
+    /// When the last thing that involves the user ended; nil before the first frame.
+    var quietSince: Double?
 
     public init() {
         let p = Displays.pointer
@@ -321,6 +324,16 @@ public final class BuddyModel: ObservableObject {
         }
     }
 
+    /// Something is going on with the user or a task, so the companion stays
+    /// awake. An open microphone is the Listening state: it never looks asleep
+    /// while it hears you.
+    var busy: Bool {
+        state != .idle || confirm != nil || bubble != nil || flight != nil || tracePath != nil || holdUntil != nil
+    }
+
+    /// Demos and screenshots: pretend it has been quiet for `seconds`.
+    public func skipQuiet(to seconds: Double) { quietSince = Self.now - seconds }
+
     public func clickRipple(at p: CGPoint) { ripple = (p, Self.now) }
 
     // MARK: - Frame step
@@ -391,6 +404,8 @@ public final class BuddyModel: ObservableObject {
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }
         if let b = burstStart, t - b > 0.7 { burstStart = nil }
+        if busy || quietSince == nil { quietSince = t }
+        p.mood = BuddyRest.mood(quiet: t - (quietSince ?? t))
         pose = p
     }
 }

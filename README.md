@@ -17,7 +17,7 @@
 <p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
 
 <p align="center">
-  <img src="assets/mino-hook-talk-small.gif" alt="Mino in motion: you say what you want, and the Mino companion flies to the right spot on screen and does it." width="420">
+  <img src="assets/mino-hook-talk-small.gif" alt="Mino in motion: the Mino companion naps in a corner, wakes up smiling when you talk, then flies to the right spot on screen and does what you asked." width="420">
 </p>
 
 Mino is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
@@ -143,7 +143,7 @@ flowchart LR
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/mino-readme-hero-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/mino-readme-hero-light.png">
-    <img src="assets/mino-readme-hero-light.png" alt="Talk, it clicks. A spoken request, &quot;Find Jev in Directory&quot;, and the Mino cursor moving to the search field of a contacts app on a Mac.">
+    <img src="assets/mino-readme-hero-light.png" alt="Talk, it clicks. A spoken request, &quot;Find Jev in Directory&quot;, and the Mino companion flying to the search field of a contacts app on a Mac.">
   </picture>
 </p>
 
@@ -253,9 +253,9 @@ Live mode is a preview. Results with real models are still being measured, and t
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/mino-app-popover-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/mino-app-popover-light.png">
-    <img src="assets/mino-app-popover-light.png" alt="The Mino menu-bar popover: a field to ask Mino to do something with a Control-Space hint, the Dry-run, Background and Drive mode switch, and a running task, Search for Jev, with its finished steps, a Press Search step waiting 3 seconds, and a Stop button." width="360">
+    <img src="assets/mino-app-popover-light.png" alt="The Mino menu-bar popover: a field to ask Mino to do something with a Control-Space hint, the Live switch, the Dry-run, Background, Drive and Guide modes, and a running task, Search for Jev, with its finished steps, a Press Search step waiting 3 seconds, and a Stop button." width="360">
   </picture>
-  <img src="assets/mino-app-onboarding-light.png" alt="Mino onboarding, step 4 of 6: Pick a model, with a provider menu, the model name, a field to paste the key into the Keychain, and a link to use the Demo model instead." width="440">
+  <img src="assets/mino-app-onboarding-light.png" alt="The last page of Mino onboarding, Try it safely: a practice Directory app with the smiling Mino companion beside it, a Show me button, the Background and Guide modes, and a reminder that pressing Esc twice stops everything." width="440">
 </p>
 
 Mino for Mac is a menu-bar app in `app/` (Swift, macOS 14 or later). It captures the screen, streams it with your voice to the Mino brain, and runs the brain's commands. Build it with the Command Line Tools; Xcode is not needed.
@@ -322,8 +322,20 @@ In every mode, **Esc twice** within one second stops everything. Actions that ne
 The companion shows what Mino is doing at a glance:
 
 <p align="center">
-  <img src="assets/mino-app-states-dark.png" alt="The Mino companion in seven states: Idle follows your cursor, Listening shows rings that follow your voice, Thinking shimmers, Working flies and leaves a trail, Paused is amber and still, Error shakes once with a plain message, Done has landed and verified.">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mino-app-states-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/mino-app-states-light.png">
+    <img src="assets/mino-app-states-light.png" alt="The Mino companion in eleven states. Listening smiles and nods along, Thinking looks up and shimmers, Working flies and leaves a trail, Done has landed and verified. Idle follows your cursor, Napping blows a bubble when it stays quiet, Waking up is when the bubble pops, Music puts headphones on between naps. Waiting asks you first, Paused is amber and still, Error shakes once with a plain message." width="740">
+  </picture>
 </p>
+
+It also has moods, so you can tell from the corner of your eye whether it is awake:
+
+- **You talk, it smiles.** When the microphone opens (push to talk or Live) it wakes at once, smiles and nods along with your voice. It never looks asleep while the microphone is open.
+- **You go quiet, it naps.** After about 15 seconds with nothing to do it closes its eyes and blows a bubble. The bubble pops, it wakes with a start and has a look around.
+- **In between, it listens to music.** If it is still quiet it puts its headphones on for a song, then naps again. This is only a drawing: no sound plays.
+
+With Reduce Motion on, the moods are still pictures. The companion and its moods are part of the Mac app; the Windows and Linux clients do not have them yet.
 
 In Background mode, Mino checks that Cmd+A selected the entire text field before replacing its contents.
 

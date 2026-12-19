@@ -1,26 +1,29 @@
 import AppKit
 import SwiftUI
 
-/// The Drop: a circle (r 9, centre 16,16 in a 28 pt box) with a tangent point
-/// at (3, 3), which is the hotspot.
+/// The Drop, the outline of Mino's logo: a round part (`radius` at `center` in
+/// a 28 pt box) that narrows to a soft tip at (3, 3), which is the hotspot.
 public struct DropShape: Shape {
+    public static let center = CGPoint(x: 16, y: 16)
+    public static let radius: CGFloat = 10.42
     public init() {}
     public func path(in rect: CGRect) -> Path {
-        let k = rect.width / 28
+        let k = rect.width / 28, c = Self.center, r = Self.radius
         func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * k, y: rect.minY + y * k) }
+        // Both sides leave the circle at a tangent.
+        let a = atan2(5.87 - c.y, 18.46 - c.x), b = atan2(18.46 - c.y, 5.87 - c.x)
         var path = Path()
-        path.move(to: p(3, 3))
-        path.addLine(to: p(18.43, 7.34))
-        let c = p(16, 16)
-        let a0 = atan2(7.34 - 16, 18.43 - 16)
-        let a1 = atan2(18.43 - 16, 7.34 - 16)
-        path.addArc(center: c, radius: 9 * k, startAngle: .radians(a0), endAngle: .radians(a1), clockwise: false)
+        path.move(to: p(5.61, 2.75))
+        path.addLine(to: p(18.46, 5.87))
+        path.addArc(center: p(c.x, c.y), radius: r * k, startAngle: .radians(a), endAngle: .radians(b), clockwise: false)
+        path.addLine(to: p(2.75, 5.61))
+        path.addQuadCurve(to: p(5.61, 2.75), control: p(1.82, 1.82))
         path.closeSubpath()
         return path
     }
 }
 
-/// Inner glyph: pause bars, check or "!".
+/// Inner glyph, in place of the face: pause bars or "!".
 struct BuddyGlyph: View {
     let state: BuddyState
     var body: some View {
@@ -33,8 +36,6 @@ struct BuddyGlyph: View {
                 }
             case .error:
                 Text("!").font(.system(size: 10, weight: .heavy))
-            case .done:
-                Image(systemName: "checkmark").font(.system(size: 7.5, weight: .heavy))
             default:
                 EmptyView()
             }
@@ -52,13 +53,56 @@ public struct BuddyView: View {
     public var time: Double = 0
     public var breath: Double = 0
     public var burst: Double? = nil  // seconds since a done burst started
+    public var mood: BuddyMood = .awake  // only while idle
 
-    public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0, burst: Double? = nil) {
+    public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0, burst: Double? = nil,
+                mood: BuddyMood = .awake)
+    {
         self.state = state
         self.micLevel = micLevel
         self.time = time
         self.breath = breath
         self.burst = burst
+        self.mood = state == .idle ? mood : .awake
+    }
+
+    /// Nil when a glyph stands in for the face.
+    var face: BuddyFace? {
+        let still = Theme.Motion.reduce
+        func make(_ e: BuddyFace.Eyes, _ smile: Double) -> BuddyFace {
+            BuddyFace(eyes: e, smile: smile, mood: mood, time: time, still: still)
+        }
+        switch state {
+        case .waiting, .paused, .error: return nil
+        case .listening, .done: return make(.happy, 12)
+        case .thinking: return make(.open(CGVector(dx: still ? 5 : 6 * sin(2 * .pi * time / 2.4), dy: -9)), 5)
+        case .working: return make(.open(.zero), 9)
+        case .idle:
+            switch mood {
+            case .asleep: return make(.shut, 6)
+            case .music: return make(.happy, 10)
+            case .woken(let t):  // wide awake, a look left and right
+                return make(.open(CGVector(dx: still || t < 0.5 ? 0 : 8 * sin(2 * .pi * (t - 0.5) / 0.9), dy: 0)), 6)
+            case .awake: return make(.open(.zero), 9)
+            }
+        }
+    }
+
+    /// The whole body leans: it nods to the voice and the music, and slumps asleep.
+    var lean: Double {
+        guard !Theme.Motion.reduce else { return 0 }
+        switch (state, mood) {
+        case (.listening, _): return (3 + 5 * min(1, micLevel)) * sin(2 * .pi * time / 1.6)
+        case (.idle, .music): return 7 * sin(2 * .pi * time / 1.44)
+        case (.idle, .asleep(let t)): return 6 * min(1, t / 1.5)
+        default: return 0
+        }
+    }
+
+    /// Up for a moment: the start after a nap.
+    var hop: Double {
+        guard !Theme.Motion.reduce, case .woken(let t) = mood else { return 0 }
+        return BuddyRest.hop(t)
     }
 
     var glow: (Color, CGFloat, CGFloat) {
@@ -95,19 +139,26 @@ public struct BuddyView: View {
                     .opacity(0.5 * (1 - b / 0.6))
                     .position(x: 16, y: 16)
             }
-            // Two stacked fills so state colour crossfades instead of interpolating gradients.
-            DropShape().fill(Theme.Gradient.body(for: .idle)).opacity(state.usesCanopy ? 1 : 0)
-            DropShape().fill(Theme.Gradient.body(for: state)).opacity(state.usesCanopy ? 0 : 1)
-            if state == .thinking {
-                ShimmerBand(time: time).frame(width: 28, height: 28).clipped().mask(DropShape())
+            ZStack {
+                if case .music = mood { HeadphoneBand() }
+                // Two stacked bodies so state colour crossfades instead of interpolating gradients.
+                GlassDrop().opacity(state.usesCanopy ? 1 : 0)
+                GlassDrop(state: state).opacity(state.usesCanopy ? 0 : 1)
+                if state == .thinking {
+                    ShimmerBand(time: time).frame(width: 28, height: 28).clipped().mask(DropShape())
+                }
+                if Theme.Accessibility.increaseContrast {
+                    DropShape().stroke(Theme.Palette.ink.opacity(0.6), lineWidth: 2.6)
+                }
+                DropShape().stroke(.white.opacity(0.95), lineWidth: 1.3)
+                if face == nil { BuddyGlyph(state: state) }
             }
-            Ellipse().fill(.white.opacity(0.35)).frame(width: 9, height: 6)
-                .rotationEffect(.degrees(-45)).position(x: 12.5, y: 12.5)
-            if Theme.Accessibility.increaseContrast {
-                DropShape().stroke(Theme.Palette.ink.opacity(0.6), lineWidth: 2.6)
-            }
-            DropShape().stroke(.white.opacity(0.95), lineWidth: 1.6)
-            BuddyGlyph(state: state)
+            .frame(width: 28, height: 28)
+            // An overlay: the face's canvas is wider than the drop and must not stretch it.
+            .overlay { face?.frame(width: 28 + 2 * BuddyFace.margin, height: 28 + 2 * BuddyFace.margin) }
+            .scaleEffect(x: 1 - 0.05 * hop, y: 1 + 0.07 * hop, anchor: .bottom)
+            .rotationEffect(.degrees(lean), anchor: UnitPoint(x: 16 / 28, y: 24 / 28))
+            .offset(y: -3 * hop)
         }
         .frame(width: 28, height: 28)
         .compositingGroup()

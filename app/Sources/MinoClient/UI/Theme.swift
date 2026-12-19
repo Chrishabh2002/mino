@@ -13,10 +13,16 @@ public enum Theme {
     }
 
     public enum Palette {
-        public static let canopy = dynamic(0xFF6233, 0xFF7246)
-        public static let canopyHi = dynamic(0xFF8F61, 0xFF9C73)
-        public static let canopyDeep = dynamic(0xE34A1C, 0xF0582B)
-        public static let canopySoft = dynamic(0xFF6233, 0xFF7246, la: 0.12, da: 0.16)
+        /// The brand blue: accents, links, selected things.
+        public static let canopy = dynamic(0x1570DC, 0x3B9BFF)
+        public static let canopyHi = dynamic(0x35B0FF, 0x6CC4FF)
+        public static let canopySoft = dynamic(0x1570DC, 0x3B9BFF, la: 0.12, da: 0.18)
+        /// Behind white text: at least 4.5:1 in light and dark.
+        public static let action = dynamic(0x1570DC, 0x1570DC)
+        public static let actionDeep = dynamic(0x0F5CC4, 0x0F5CC4)
+        /// What the agent draws on the screen when it names no colour. Not the
+        /// brand blue: a blue outline gets lost on a window full of blue controls.
+        public static let annotation = dynamic(0xFF6233, 0xFF7246)
         public static let sky = dynamic(0x5E9BFF, 0x7EAFFF)
         public static let hold = dynamic(0xF2A600, 0xFFBB2E)
         public static let holdDeep = dynamic(0xD48A00, 0xE8A010)
@@ -38,15 +44,17 @@ public enum Theme {
             switch s {
             case .waiting, .paused: return [Palette.hold.opacity(0.85), Palette.hold, Palette.holdDeep]
             case .error: return [Palette.cutaway.opacity(0.85), Palette.cutaway, Palette.cutaway]
-            default: return [Palette.canopyHi, Palette.canopy, Palette.canopyDeep]
+            default: return glass
             }
         }
+        /// The logo's sky-blue glass, top to bottom; the same in light and dark.
+        public static let glass = [0x8AE6FF, 0x3CBCFF, 0x2798FF, 0x1F7DFA].map { Color(nsColor: NSColor(hex: $0)) }
         public static func body(for s: BuddyState) -> LinearGradient {
-            LinearGradient(colors: colors(for: s), startPoint: .topLeading, endPoint: .bottomTrailing)
+            LinearGradient(colors: colors(for: s), startPoint: UnitPoint(x: 0.5, y: 0.08), endPoint: UnitPoint(x: 0.5, y: 0.94))
         }
-        /// Altitude: high (cool) to horizon (warm), for onboarding art.
+        /// Altitude: high (blue) to horizon (first light), for onboarding art.
         public static let altitude = LinearGradient(
-            colors: [Color(nsColor: NSColor(hex: 0x8DB3EC)), Color(nsColor: NSColor(hex: 0xC9D3EA)), Color(nsColor: NSColor(hex: 0xF6C9A8)), Color(nsColor: NSColor(hex: 0xF4A27C))],
+            colors: [Color(nsColor: NSColor(hex: 0x8FD3FF)), Color(nsColor: NSColor(hex: 0xC3E7FF)), Color(nsColor: NSColor(hex: 0xE8F5FF)), Color(nsColor: NSColor(hex: 0xFFE1CD))],
             startPoint: .top, endPoint: .bottom)
     }
 

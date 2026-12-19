@@ -123,7 +123,7 @@ struct HistoryView: View {
     }
 
     static let clockNames = ["See", "Send", "Think", "Act", "App", "Check"]
-    static let clockColors: [Color] = [P.ink3, P.ink3.opacity(0.5), P.canopy, P.canopyHi.opacity(0.6), P.sky, P.sky.opacity(0.45)]
+    static let clockColors: [Color] = [P.ink3, P.ink3.opacity(0.5), P.canopy, P.canopy.opacity(0.45), P.landed, P.landed.opacity(0.45)]
 
     var legend: some View {
         HStack(spacing: 12) {
