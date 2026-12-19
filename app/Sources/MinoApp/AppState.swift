@@ -177,9 +177,22 @@ final class AppState: ObservableObject {
     /// on). Off: Mino asks only before quitting an app or closing a window
     /// or tab. Sent to the brain in session.create.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
+    /// What Mino does by itself while asking is on: press Enter in a search,
+    /// an address or a form (default on), and send messages (default off,
+    /// counts only with `autoReturn`). Sent to the brain in session.create.
+    @Published var autoReturn: Bool { didSet { defaults.set(autoReturn, forKey: "autoReturn"); captureChanged(oldValue != autoReturn) } }
+    @Published var autoSend: Bool { didSet { defaults.set(autoSend, forKey: "autoSend"); captureChanged(oldValue != autoSend) } }
+    /// How long a question waits, in seconds. The brain waits 60.
+    static let countdowns = 5...30
+    static func countdown(stored: Int?) -> Int {
+        // Settings used to offer 1 to 10: a question gone in 2 s can't be
+        // read, let alone answered.
+        guard let stored, stored >= countdowns.lowerBound else { return 15 }
+        return min(countdowns.upperBound, stored)
+    }
     @Published var countdown: Int {
         didSet {
-            let clamped = min(10, max(1, countdown))
+            let clamped = min(Self.countdowns.upperBound, max(Self.countdowns.lowerBound, countdown))
             if clamped != countdown {
                 countdown = clamped
                 return
@@ -512,8 +525,9 @@ final class AppState: ObservableObject {
         }
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
-        let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
-        countdown = min(10, max(1, storedCountdown))
+        autoReturn = d.object(forKey: "autoReturn") as? Bool ?? true
+        autoSend = d.bool(forKey: "autoSend")
+        countdown = Self.countdown(stored: d.object(forKey: "countdown") as? Int)
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
@@ -1016,6 +1030,8 @@ final class AppState: ObservableObject {
         cfg.captureMode = captureMode
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
+        cfg.autoReturn = autoReturn
+        cfg.autoSend = autoReturn && autoSend
         cfg.confirmCountdown = Double(countdown)
         cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance

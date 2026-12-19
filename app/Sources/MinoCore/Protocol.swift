@@ -116,13 +116,18 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// false: the user turned confirmations off; the brain asks only before
     /// quitting an app or closing a window or tab.
     public var confirmations: Bool?
+    /// true: Return in a search, address or form field and typing run without
+    /// asking; a message, a terminal line or a payment still asks.
+    public var auto_return: Bool?
+    /// true (with auto_return): messages go out without asking too.
+    public var auto_send: Bool?
     /// Optional features this client implements: "ax.query", "live", "voice.out",
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
     public init(client: String = Mino.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
-                capabilities: [String]? = Mino.capabilities) {
+                autoReturn: Bool = false, autoSend: Bool = false, capabilities: [String]? = Mino.capabilities) {
         self.client = client
         self.displays = displays
         self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
@@ -131,6 +136,8 @@ public struct SessionCreate: Codable, Equatable, Sendable {
         self.target_app = targetApp
         self.capture = capture.rawValue
         self.confirmations = confirmations ? nil : false
+        self.auto_return = autoReturn ? true : nil
+        self.auto_send = autoReturn && autoSend ? true : nil
         self.capabilities = capabilities
     }
 }

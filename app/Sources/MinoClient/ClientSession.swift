@@ -19,6 +19,11 @@ public struct SessionConfig {
     /// Ask before sending, deleting, paying or entering credentials. Off: ask
     /// only before quitting an app or closing a window or tab.
     public var confirmations = true
+    /// Press Return in a search, address or form field, and type, without
+    /// asking. A message, a terminal line or a payment still asks.
+    public var autoReturn = false
+    /// Send messages without asking too. Counts only with `autoReturn`.
+    public var autoSend = false
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
     /// picks this shorter one. 10 matches the old hard cap.
@@ -346,7 +351,8 @@ public final class ClientSession {
     func opened() {
         let displays = Displays.all().map(Displays.info)
         let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
-                                   capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
+                                   capture: config.captureMode, confirmations: config.confirmations,
+                                   autoReturn: config.autoReturn, autoSend: config.autoSend, capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
             o["drive_consent"] = .bool(config.driveConsent)
@@ -1421,9 +1427,12 @@ public final class ClientSession {
         inFlight = nil
         busy = false
         generation = UUID()
+        executor.interrupt()  // a line being typed ends at its next key, so the stop is not kept waiting
         let released = work.sync {
             simulation.releaseAll()
-            return executor.releaseAll()
+            let names = executor.releaseAll()
+            executor.resume()
+            return names
         }
         guard let scope else { return }
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {

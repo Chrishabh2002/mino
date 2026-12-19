@@ -132,7 +132,7 @@
 
     "SessionCreate": {
       "x-events": ["session.create"], "x-direction": "client-to-brain", "x-swift": "SessionCreate",
-      "description": "First event of every session. capture \"screen\" (the default) sends the full display; \"app\" (Private mode) only target_app's windows. Without capture, a client that names target_app is treated as \"app\" (older clients). confirmations false: the brain asks for confirmation only before quit and close shortcuts (deny rules still apply). app_notes false: the user's per-app notes are never sent to the model in this session. Guide explains and points, never acts.",
+      "description": "First event of every session. capture \"screen\" (the default) sends the full display; \"app\" (Private mode) only target_app's windows. Without capture, a client that names target_app is treated as \"app\" (older clients). confirmations false: the brain asks for confirmation only before quit and close shortcuts (deny rules still apply). auto_return true: Return in a search, address or form field and typing into an unknown focus run without asking; Return still asks where it sends a message or runs a terminal line. auto_send true (with auto_return): sending a message runs without asking too, unless it is about money. Both count only from the app that started the brain (owner_proof). app_notes false: the user's per-app notes are never sent to the model in this session. Guide explains and points, never acts.",
       "type": "object",
       "required": ["mode", "modes"],
       "additionalProperties": false,
@@ -147,6 +147,8 @@
         "drive_consent": {"type": "boolean"},
         "capture": {"enum": ["screen", "app"]},
         "confirmations": {"type": "boolean"},
+        "auto_return": {"type": "boolean"},
+        "auto_send": {"type": "boolean"},
         "platform": {"enum": ["macos", "windows", "linux"], "description": "The keyboard the planner writes for: ctrl shortcuts on windows and linux, cmd on macos. Absent: the brain assumes its own OS."},
         "app_notes": {"type": "boolean"},
         "owner_nonce": {"type": "string", "pattern": "^[A-Za-z0-9]{32,128}$", "description": "Fresh per session, from the app that started the brain only."},

@@ -49,7 +49,8 @@ public struct ExecOutcome: Sendable {
 /// * dry-run: plans OS events, posts nothing.
 /// * background: AX first (press, focus, insert text, confirm), else
 ///   `CGEventPostToPid` to the target app; the real pointer never moves.
-/// * drive: real `CGEventPost` to the HID stream (moves the pointer).
+/// * drive: real `CGEventPost` to the HID stream (moves the pointer). Element
+///   commands click and type there too, after a hit test (RealInput.swift).
 ///
 /// Tracks held keys and buttons and releases them on stop, NACK or crash.
 /// Every posted event carries `Mino.eventTag`.
@@ -75,6 +76,47 @@ public final class Executor {
     public private(set) var postedCount = 0
     /// Element focused by the last background click, used by `type`.
     var lastFocused: AXNode?
+    /// Real events go out (not a test's recorder): bring forward what a click
+    /// lands on, wait for it, and check where the caret went.
+    public lazy var settles: Bool = poster is CGEventPoster
+    /// Drive: the app last clicked.
+    var clickedPID: pid_t?
+    /// How long a clicked field gets to take the caret.
+    var caretWait: Double = 0.3
+    /// Raise the window under a point. Replaceable in tests.
+    var raiseWindow: (pid_t, CGPoint) -> Void = Executor.raiseWindow
+    /// The text field of an app under a point. Replaceable in tests.
+    var fieldAt: (pid_t, CGPoint) -> AXNode? = { pid, p in
+        Executor.textField(from: AXNode.application(pid: pid).element(at: p))
+    }
+    /// The app with the topmost ordinary window that is not Mino's.
+    /// Replaceable in tests.
+    lazy var appBehind: () -> pid_t? = { [ownPID] in
+        Apps.windowRows().lazy.filter { ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 }
+            .compactMap { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value }.first { $0 != ownPID }
+    }
+    /// An app with windows of its own, not a menu bar extra or a system agent.
+    /// Replaceable in tests.
+    var isRegularApp: (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular }
+
+    /// A stop was asked for: what is being posted ends before its next event
+    /// (a long text, a glide), and nothing starts until `resume`. Any thread.
+    private let stopLock = NSLock()
+    private var stopAsked = false
+    public var interrupted: Bool {
+        stopLock.lock()
+        defer { stopLock.unlock() }
+        return stopAsked
+    }
+    public func interrupt() { setStop(true) }
+    public func resume() { setStop(false) }
+    private func setStop(_ on: Bool) {
+        stopLock.lock()
+        stopAsked = on
+        stopLock.unlock()
+    }
+    struct Interrupted: Error {}
+    static let interruptedError = "interrupted"
     /// Only the next command can use a verified background Cmd+A.
     private(set) var selectedAll: SelectedAll?
     /// Drive mode with a target app refuses clicks that would land on another
@@ -255,6 +297,8 @@ public final class Executor {
             return Apps.find(name)?.processIdentifier
         }
         if let p = point, let pid = windowOwner(p) { return pid }
+        // Drive's keys go to the app in front, whatever was clicked before.
+        if mode == .drive, let f = frontmostPID(), f != ownPID { return f }
         if let path = launchingPath {
             // A Background `open` of an app still launching: its keys wait for
             // it, and never go to the app used before or the one in front.
@@ -325,6 +369,11 @@ public final class Executor {
             return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
                                planned: planned, cursor: cursor)
         case .drive:
+            let clicks = settles && planned.contains { $0.kind == .mouseDown }
+            // Mino's own pill sits under the control it points at: the click
+            // goes through it, to the app.
+            if clicks { OwnWindows.yieldClicks() }
+            defer { if clicks { OwnWindows.takeClicksAgain() } }
             // A release without a point (`release_mouse`) always goes through.
             if targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
                 // HID events land on the frontmost window under the point:
@@ -368,9 +417,30 @@ public final class Executor {
                 // A release goes where its key went down.
                 keysTo = keyPID.map { .process($0) }
             }
+            var owner: pid_t?
+            var field: AXNode?, focusBefore: AXNode?
+            let frontBefore = clicks ? frontmostPID() : nil
+            if clicks, let p = cursor, held.button == nil {
+                owner = frontBeforeClick(p)
+                if let owner { clickedPID = owner }
+                if interrupted { return ExecOutcome(ok: false, error: Self.interruptedError, via: "none", planned: planned, cursor: cursor) }
+                if let owner, windowOwner(p) != owner {
+                    // Something else came over that point: look again first.
+                    return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
+                }
+                if let owner, case .click(_, _, .left, _) = cmd {
+                    field = fieldAt(owner, p)
+                    if field != nil { focusBefore = AXNode.application(pid: owner).focused }
+                }
+            }
+            if settles, keysTo == nil, planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }), !leaveOwnWindows() {
+                return Self.focusFailed
+            }
             let t = clock.now()
             do {
                 try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
+            } catch is Interrupted {
+                return ExecOutcome(ok: false, error: Self.interruptedError, via: "hid-events", postedAt: t, planned: planned, cursor: cursor)
             } catch is TargetLeftFront {
                 // Keys stop only on the pid path, so what went out went to the pid.
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
@@ -383,7 +453,11 @@ public final class Executor {
             // Keys posted to the shared app's process are not HID events.
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
-            return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
+            var out = ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
+            if let owner {
+                out.observed = settleClick(field, owner: owner, frontBefore: frontBefore, focusBefore: focusBefore)
+            }
+            return out
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
         }
@@ -396,6 +470,7 @@ public final class Executor {
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
+                if interrupted { throw Interrupted() }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -425,6 +500,8 @@ public final class Executor {
                 }
                 if let at { lastPoint = at }
             }
+        } catch let stop as Interrupted {
+            throw stop  // the stop lets go of what is held, and reports it
         } catch {
             releaseAll()
             throw error
@@ -491,6 +568,8 @@ public final class Executor {
             try postAll(planned, to: .process(pid))
         } catch let refused as RefusedKeys {
             return fail(refused.message)
+        } catch is Interrupted {
+            return fail(Self.interruptedError)
         } catch {
             return fail("\(error)")
         }
@@ -867,6 +946,15 @@ public final class Executor {
                 launchingPath = nil
             }
         }
+        if mode == .drive, settles {
+            // Keys go to the app in front: the next line must not run before
+            // what this one opened is there.
+            switch target {
+            case .app(let path): _ = waitInFront(path)
+            case .link(let url, let browser): if let path = (browser ?? defaultHandler(url))?.path { _ = waitInFront(path) }
+            case .folder: _ = waitInFront(Self.finderPath)
+            }
+        }
         if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
            let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
             observed["opened_app"] = app.localizedName
@@ -887,9 +975,7 @@ public final class Executor {
     }
 
     /// Bring a running app forward when the open alone did not. Replaceable in tests.
-    public var activateApp: (pid_t) -> Void = { pid in
-        DispatchQueue.main.async { NSRunningApplication(processIdentifier: pid)?.activate(options: []) }
-    }
+    public var activateApp: (pid_t) -> Void = Executor.activate
     /// How long a Background open waits for its app to be in front.
     public var openFrontWait: TimeInterval = 1.5
 
@@ -900,9 +986,12 @@ public final class Executor {
         var asked = false
         while true {
             if let pid = runningPID(path) {
-                lastPID = pid
-                launchingPath = nil
+                if mode == .background {  // Drive's keys go to the app in front
+                    lastPID = pid
+                    launchingPath = nil
+                }
                 if frontmostPID() == pid { return true }
+                if interrupted { return false }
                 if !asked, Date().timeIntervalSince(start) >= min(0.3, openFrontWait) {
                     asked = true
                     activateApp(pid)
@@ -968,7 +1057,8 @@ public final class Executor {
     /// Act on an element of an `ax.elements` table. Refuses an element that
     /// is not in the target app (`off_target_element`) and one whose role,
     /// name or frame changed since the table was sent (`stale_target`).
-    /// Dry-run only re-reads it. Otherwise the AX action comes first; when the
+    /// Dry-run only re-reads it. Drive clicks it and types for real
+    /// (`driveElement`). In Background the AX action comes first; when the
     /// element has none, the command falls back to a click or typed keys at
     /// the element (the same path, and checks, as pixel commands).
     /// With no target app (`screenElements`) it acts on the app the table was
@@ -1001,7 +1091,15 @@ public final class Executor {
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
-        if targetApp == nil, let p = center, windowOwner(p) != pid { return fail("covered_element") }
+        let real = mode == .drive && settles && !cmd.isShow
+        if targetApp == nil, let p = center, windowOwner(p) != pid {
+            // Drive may bring the app back over whatever covers it; its
+            // elements are read again after that.
+            guard real, now.enabled, bringForward(pid, at: p), poll(0.3, { self.windowOwner(p) == pid }) == true else {
+                return fail("covered_element")
+            }
+            if let why = ElementCheck.changed(expected, ElementReader.snapshot(node)) { return fail("stale_target", why) }
+        }
         if cmd.isShow {
             // Re-read and checked like any element line; then only shown.
             var out = ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: node.summary, cursor: center)
@@ -1017,6 +1115,7 @@ public final class Executor {
             return fail("target_changed")
         }
         lastPID = pid
+        if real { return driveElement(cmd, node: node, pid: pid, center: center, mapping: mapping, axOnly: axOnly) }
         let app = AXNode.application(pid: pid)
         let t = clock.now()
 
@@ -1108,7 +1207,7 @@ public final class Executor {
         let deadline = Date().addingTimeInterval(frontmostWait)
         while true {
             if frontmostPID() == pid { return true }
-            if !(Date() < deadline) { return false }  // `<` only: see #1167
+            if interrupted || !(Date() < deadline) { return false }  // `<` only: see #1167
             usleep(20_000)
         }
     }

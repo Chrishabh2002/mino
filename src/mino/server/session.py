@@ -331,6 +331,11 @@ class Session:
         # display.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
+        # The user lets Mino press Enter in ordinary places, and send
+        # messages, without asking (safety/gate.py). Off unless the app that
+        # started the brain asks for them.
+        self.auto_return = False
+        self.auto_send = False
         # True when this session presented the owner token of the app that
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
@@ -486,6 +491,9 @@ class Session:
             self.confirmations = True  # anyone may ask for confirmations
         elif asked is False and self.owner:
             self.confirmations = False  # only the app that started the brain turns them off
+        for key in ("auto_return", "auto_send"):
+            # The same rule: only the owner may loosen what asks.
+            setattr(self, key, data.get(key) is True and self.owner)
         platform = data.get("platform")
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")

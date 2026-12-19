@@ -5,7 +5,7 @@ import MinoCore
 // mino-client: headless Mino client. Same stack as the app, no menu-bar UI.
 //
 //   mino-client connect [--brain URL] [--mode background|dry-run|drive|guide] [--target-app NAME] [--capture screen|app]
-//               [--confirmations on|off] [--fps 4] [--text "task"] [--overlay] [--drive-consent] [--once SECONDS]
+//               [--confirmations on|off] [--auto-return on|off] [--auto-send on|off] [--fps 4] [--text "task"] [--overlay] [--drive-consent] [--once SECONDS]
 //               [--tts system|openai|off]
 //               [--live [--live-provider gemini-live:gemini-4-live] [--speak]]
 //   mino-client act [--mode ...] [--target-app NAME] LINE...      run lines locally (no brain)

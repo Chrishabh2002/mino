@@ -310,7 +310,7 @@ public final class DrawOverlayController {
                                                         time: t, bounds: bounds(for:))
         let hover: String? = { if case .shape(let i)? = hit { return i }; if case .close(let i)? = hit { return i }; return nil }()
         if hover != store.hover { store.hover = hover }
-        let interactive = hit != nil
+        let interactive = hit != nil && !OwnWindows.yielding  // Mino's own click goes through
         for p in panels {
             let on = interactive && OverlayGeometry.frame(of: p.display).contains(pointer)
             if p.ignoresMouseEvents == on { p.ignoresMouseEvents = !on }

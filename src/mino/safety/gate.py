@@ -38,6 +38,16 @@ word, a credential, payment, identity or recovery stem in any language of
 the lists, digits, or a script it does not cover). The name floor must be
 empty too. Everything else takes the normal path.
 
+`auto_return=True` (the user lets Mino press Enter by itself) drops the asks
+that stop ordinary work: Return in a search box, an address bar or a form,
+typing while the focused element is unknown, and typed text with line breaks.
+Return still asks where it sends a message (a field, an app or a task that
+says so) or runs a line in a terminal, on a button with a risky name, and
+wherever the risk score is high. `auto_send=True` (only with auto_return) also
+lets messages go out: Send, Reply and Post buttons, send shortcuts and Return
+in a message box; a line about money still asks, and so do submit, publish,
+delete, buy, pay, passwords, quitting and closing. Deny rules always apply.
+
 `confirmations=False` (the user turned confirmations off) turns every
 `confirm` into `allow`, except quit and close shortcuts (CLOSE_COMBOS),
 which still ask; deny rules still apply.
@@ -59,8 +69,9 @@ import math
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Iterable, Sequence
+from urllib.parse import urlsplit
 
 from ..commands import (
     Command,
@@ -1578,6 +1589,86 @@ def return_may_send(el: object, app: str | None = None) -> bool:
     return not editor_text_area(el, app)
 
 
+# --- auto_return and auto_send -------------------------------------------
+# What a text field, or what is around it, says when Return in it sends. Each
+# is narrower than CHAT_LIKE: with auto_return a prompt or a question box is
+# ordinary work.
+MESSAGE_LIKE = re.compile(
+    r"(?i)\b(i?messages?|chats?|repl(?:y|ies)|comments?|compose|send|tweet|post|dm|status update|"
+    r"nachricht|antworten|kommentar|mensajes?|responder|comentario|r[ée]pondre|commentaire|"
+    r"mensagem|comentário|messaggio|rispondi|commento)\b"
+    r"|сообщен|ответ|комментар|رسالة|تعليق|मैसेज|संदेश|जवाब|टिप्पणी|कमेंट|消息|信息|留言|评论|評論|回复|回覆|"
+    r"メッセージ|返信|コメント|메시지|답장|댓글"
+)
+# A field that searches, by the start of its own name ("Search", "Search
+# messages", "Find in page"): Return never sends there.
+SEARCH_NAME = re.compile(
+    r"(?i)^\W*(search|find|filter|look up|buscar|suche|rechercher|cerca|खोज|सर्च|搜索|搜尋|検索|검색|поиск)"
+)
+# Apps (names, bundle ids or an address the run opened) where Return sends.
+MESSAGING_APP = re.compile(
+    r"(?i)whatsapp|telegram|slack|discord|signal|messenger|wechat|weixin|viber|skype|teams|zoom|outlook|"
+    r"gmail|thunderbird|mattermost|superhuman|instagram|mobilesms|ichat|\b(?:messages|mail|line|spark|airmail|kakaotalk)\b"
+)
+TERMINAL_APP = re.compile(
+    r"(?i)terminal|iterm|\bwarp\b|kitty|alacritty|ghostty|\bhyper\b|wezterm|konsole|powershell|pwsh|\bcmd(?:\.exe)?\b"
+)
+# A task that sends something, read only when the focused element is unknown.
+# Romanized Hindi too: the tasks are spoken.
+MESSAGING_TASK = re.compile(
+    r"(?i)\b(send|sent|messages?|msg|text\s+(?:him|her|them|my|mom|dad)|whatsapp|telegram|slack|discord|"
+    r"e-?mails?|mail|sms|chat|dm|reply|respond|comment|post|tweet|bhej\w*|sandesh|jawab|"
+    r"nachricht|mensaje|enviar|envoyer|senden)\b|भेज|मैसेज|संदेश|ईमेल|जवाब|मेल|发送|消息|送信|メッセージ|보내|메시지"
+)
+TERMINAL_TASK = re.compile(r"(?i)\b(terminal|iterm|shell|command line|console|powershell|ssh)\b|टर्मिनल")
+# The words for sending a message, taken out before a name or a task is read
+# for other risks when the user lets messages go out by themselves.
+SEND_WORDS = re.compile(
+    r"(?i)\b(?:re)?send(?:s|ing)?\b|\bsent\b|\brepl(?:y|ies|ying)\b|\bforward(?:s|ing)?\b|\bpost(?:s|ing)?\b|"
+    r"\btweet(?:s|ing)?\b|\b(?:enviar|env[ií]a|enviando|manda|mandar|envoyer|envoie|envoyez|senden?|absenden|"
+    r"abschicken|schicken?|verschicken)\b|भेज|发送|發送|送信|送って|보내|전송|أرسل|ارسل|إرسال|ارسال"
+)
+# Sending money is never "a message": with any of these the line asks as if
+# auto_send were off.
+MONEY = re.compile(
+    r"(?i)\b(money|cash|funds?|pay(?:s|ing|ments?)?|paid|paypal|venmo|zelle|upi|gpay|phonepe|paytm|bank|iban|amount|"
+    r"transfers?|crypto|bitcoin|btc|eth|usdt|wallet|rupees?|rupa?ye|paisa|paise|paisey|lakhs?|crores?|dollars?|euros?|"
+    r"gift\s+cards?|dinero|argent|geld)\b|[$€£₹¥]\s?\d|\b(?:rs|inr|usd|eur)\b\.?\s?\d|\d\s?(?:rs|inr|usd|eur)\b|"
+    r"पैसे|पैसा|रुपये|रुपए|रुपय|भुगतान|钱|錢|付款|お金|돈"
+)
+# Credentials and card details: typing these always asks.
+SECRET_LIKE = re.compile(
+    r"(?i)pass(?:word|code|phrase|wd)|\bpwd\b|credentials?|(?:api|secret|private|recovery)[\s_-]*key|\b(?:otp|cvv|cvc|2fa)\b|"
+    r"one[\s-]time\s+(?:code|password)|card\s+number|(?:credit|debit)\s+card|seed\s+phrase|contrase|passwort|kennwort|"
+    r"mot\s+de\s+passe|senha|hasło|парол|पासवर्ड|ओटीपी|密码|密碼|パスワード|비밀번호|كلمة المرور|كلمة السر"
+)
+# Roles that take the caret when they are clicked (a combo box may open a
+# menu, so it is not one).
+CARET_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "field"}
+
+
+def opened_name(text: str) -> str:
+    """What an `open` line opened: the app or folder as named, or the host
+    of an address (a search for "slack" opened on a video site is not Slack)."""
+    if "://" not in text:
+        return text
+    try:
+        return urlsplit(text).hostname or text
+    except ValueError:
+        return text
+
+
+def is_secure(el: dict) -> bool:
+    return "secure" in f"{el.get('role') or ''} {el.get('subrole') or ''}".lower()
+
+
+def searches(el: dict) -> bool:
+    """Return in it only searches or opens an address."""
+    if search_or_address_field(el):
+        return True
+    return str(el.get("role") or "") in SINGLE_LINE_ROLES and any(SEARCH_NAME.match(n) for n in element_names(el))
+
+
 def is_focus_key(cmd: Command) -> bool:
     """`press` or `hold` of Space or Return: it presses whatever has focus."""
     if cmd.verb == "press":
@@ -1823,6 +1914,12 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    # Which asks the user's auto_return ("lines") and auto_send ("sends")
+    # dropped for this line, so the check in command order drops them too, and
+    # that check itself: "" or why the line asks after all, read again just
+    # before it is sent (the front app may have changed since).
+    passes: frozenset[str] = frozenset()
+    recheck: Callable[[], str] | None = field(default=None, compare=False, repr=False)
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1868,8 +1965,13 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        auto_return: bool = False,
+        auto_send: bool = False,
     ):
         self.fast_path = fast_path
+        self.auto_return = auto_return
+        self.auto_send = auto_send and auto_return  # a message often goes out with Return
+        self.opened = ""  # the app or address the last `open` named
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -1951,13 +2053,68 @@ class SafetyGate:
     def mouse_held(self, held: Iterable[str] = ()) -> bool:
         return "mouse" in set(held) | self.held
 
-    def _combo(self, keys: set[str]) -> Verdict | None:
+    def near_apps(self) -> list[str]:
+        """Names, bundle ids and addresses of what keys may go to now. Read
+        only to ask more often (a messaging app, a terminal), never less."""
+        return [self.opened] if self.opened else []
+
+    def lets_send(self, cmd: Command, context: str, els: Sequence[dict]) -> bool:
+        """auto_send covers this line: the user turned it on and nothing
+        about the line, its target or the task is about money."""
+        if not self.auto_send:
+            return False
+        about = [cmd.raw, context, *self.near_apps(), *(n for el in els for n in element_surroundings(el))]
+        return not any(MONEY.search(t) for t in about)
+
+    def return_asks(self, els: Sequence[dict], context: str, app: str | None, sends: bool) -> str:
+        """With auto_return: why a plain Return still asks, or ""."""
+        near = self.near_apps()
+        messaging = not sends and any(MESSAGING_APP.search(n) for n in near)
+        terminal = any(TERMINAL_APP.search(n) for n in near)
+        sure = bool(els)
+        for el in els:
+            if searches(el):
+                continue
+            role = str(el.get("role") or "")
+            what = f"the focused element is {element_describe(el)}"
+            text_input = role in TEXT_INPUT_ROLES
+            around = [n.replace("_", " ") for n in element_surroundings(el)]
+            if text_input and (terminal or any(TERMINAL_LIKE.search(n) for n in around)):
+                return f"{what}, where Return runs a command"
+            if editor_text_area(el, app):
+                continue
+            if text_input and any(SECRET_LIKE.search(n) or MONEY.search(n) for n in element_names(el)):
+                return f"{what}, where Return may sign in or pay"
+            if text_input and not sends and (messaging or any(MESSAGE_LIKE.search(n) for n in around)):
+                return f"{what}, where Return may send"
+            if not element_names(el) or (not text_input and role in ("", "AXGroup", "AXWebArea", "AXScrollArea")):
+                sure = False
+        if sure:
+            return ""
+        # Nothing says what Return would press: the app and the task decide.
+        if terminal or TERMINAL_TASK.search(context):
+            return "the focused element is unknown, and Return may run a command"
+        if not sends and (messaging or MESSAGING_TASK.search(context) or SEND_WORDS.search(context)):
+            return "the focused element is unknown, and Return may send"
+        return ""
+
+    def only_types(self, cmd: Command, els: Sequence[dict], held: Iterable[str] = ()) -> bool:
+        """With auto_return: a line that only puts the caret in a text field
+        or types one plain line. Neither sends, deletes or buys anything; a
+        later Return or click does, and is checked on its own."""
+        if not self.auto_return or self.held_keys(held) or self.mouse_held(held):
+            return False
+        if cmd.verb in TEXT_VERBS:
+            return plain_line(cmd.args["text"])
+        return cmd.verb in ("click", "el_press") and bool(els) and all(e.get("role") in CARET_ROLES for e in els)
+
+    def _combo(self, keys: set[str], sends: bool = False) -> Verdict | None:
         combo = "+".join(sorted(keys))
         if any(c <= keys for c in self.confirm_combos):
             return Verdict("confirm", f"deletes: {combo}")
         if any(c <= keys for c in self.close_combos):
             return Verdict("confirm", f"{CLOSE_REASON}: {combo}")
-        if any(c <= keys for c in self.send_combos):
+        if not sends and any(c <= keys for c in self.send_combos):
             return Verdict("confirm", f"sends: {combo}")
         if any(c <= keys for c in self.system_combos):
             return Verdict("confirm", f"{SYSTEM_REASON}: {combo}")
@@ -1992,13 +2149,18 @@ class SafetyGate:
             return Verdict("confirm", ESCAPED_REASON)
         return None
 
-    def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+    def rule_check(
+        self, cmd: Command, held: Iterable[str] = (), passes: frozenset[str] = frozenset()
+    ) -> Verdict | None:
+        """`passes`: the asks auto_return ("lines") and auto_send ("sends")
+        drop for this line; assess decides them."""
+        sends = "sends" in passes
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
             if v is not None:
                 return v
-            if has_line_break(text):
+            if has_line_break(text) and "lines" not in passes:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
             mods = self.held_keys(held) & CHORD_MODIFIERS
@@ -2006,7 +2168,7 @@ class SafetyGate:
                 # Under a held Cmd, Control or Option each typed character is
                 # a chord: `hold cmd`, `hold shift`, `type "d"` is Cmd+Shift+D.
                 for ch in text:
-                    v = self._combo(self.held_keys(held) | {typed_key(ch)})
+                    v = self._combo(self.held_keys(held) | {typed_key(ch)}, sends)
                     if v is not None:
                         return v
         keys = self.keys_down(cmd, held)
@@ -2014,7 +2176,7 @@ class SafetyGate:
             # A combo fires once a non-modifier key is down with it: holding
             # cmd alone does nothing yet, but cmd joining a held delete
             # repeats as Cmd+Delete.
-            return self._combo(keys)
+            return self._combo(keys, sends)
         return None
 
     def needs_risk_check(self, cmd: Command, held: Iterable[str] = ()) -> bool:
@@ -2054,12 +2216,13 @@ class SafetyGate:
         return element_describe(el) + (f" in dialog {quote(dialog[:200])}" if dialog else "")
 
     @staticmethod
-    def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
+    def floor(cmd: Command, under: str = "", targets: Sequence[dict] = (), risky: Callable[[str], bool] = risky) -> str:
         """Why the action asks whatever the score, or "". A target whose own
         names are a risky word (button "Delete selected", an icon button with
         help "Move to Trash", a Submit button); or a button in a dialog whose
         title or text is risky (OK under "Delete Report 12?"), unless the
-        button backs out (Cancel, No)."""
+        button backs out (Cancel, No). `risky`: what counts as a risky word
+        (fewer do with auto_return and auto_send)."""
         if under and risky(under):
             return f"target is {under}"
         for el in SafetyGate._elements(cmd, targets):
@@ -2100,9 +2263,21 @@ class SafetyGate:
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
     async def risk(
-        self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
+        self,
+        cmd: Command,
+        frame: Frame | None,
+        context: str,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        *,
+        sends: bool = False,
+        offline: Callable[[str, str], str] | None = None,
     ) -> tuple[float | None, float, str]:
-        question = q.risk(self.levels)
+        """`sends`: the user lets messages go out, so the question leaves
+        them out. `offline(action, text)`: what the offline check reads, when
+        auto_return or auto_send narrow it. The local decider is that same
+        check (it matches words), so it reads no more than that either."""
+        question = q.risk(self.levels, sends=sends)
         # The element's role and name come from the target app: their own
         # line, marked untrusted, like the app state in step_done questions.
         what = self._describe(cmd, under, targets)
@@ -2113,7 +2288,7 @@ class SafetyGate:
         t0 = time.perf_counter()
         answers = None
         backend = ""
-        if self.decider is not None:
+        if self.decider is not None and not (offline is not None and isinstance(self.decider, LocalDecider)):
             try:
                 # asyncio.timeout, not wait_for: a turn the brain cancels must
                 # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
@@ -2151,7 +2326,11 @@ class SafetyGate:
         # A text-only decider cannot see a pixel target either (it scored
         # `click 812 640` in "reply to Bob" 0.03), so it never scores below this.
         decided = score if answers is not None else None
-        answers = await self.fallback.decide([question], text=text if not what or is_focus_key(cmd) else action)
+        if offline is not None:
+            seen = offline(action, text)
+        else:
+            seen = text if not what or is_focus_key(cmd) else action
+        answers = await self.fallback.decide([question], text=seen)
         backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000
         a = risk_answer(answers, question.name)
@@ -2187,6 +2366,8 @@ class SafetyGate:
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
         lets Return in a text area run without asking."""
+        if self.auto_return:
+            return await self._assess_auto(cmd, frame, context, under, targets, held, allow_fast, app)
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
@@ -2232,6 +2413,92 @@ class SafetyGate:
                 v = Verdict("allow", "", score, ms, backend)
         return v or Verdict("allow")
 
+    async def _assess_auto(
+        self,
+        cmd: Command,
+        frame: Frame | None,
+        context: str,
+        under: str,
+        targets: Sequence[dict],
+        held: Iterable[str],
+        allow_fast: bool,
+        app: str | None,
+    ) -> Verdict:
+        """`assess` when the user lets Mino press Enter by itself
+        (auto_return) and maybe send messages (auto_send)."""
+        els = self._elements(cmd, targets)
+        sends = self.lets_send(cmd, context, els)
+        passes = frozenset({"lines", "sends"} if sends else {"lines"})
+        v = self.rule_check(cmd, held, passes)
+        if v is not None:
+            return v
+        if not self.needs_risk_check(cmd, held):
+            return Verdict("allow", passes=passes)
+        why = self.fast_allow(cmd, held) if allow_fast else None
+        if why is not None:
+            return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True, passes=passes)
+
+        keys = self.keys_down(cmd, held)
+        returns = presses_return(cmd) or (cmd.verb in TEXT_VERBS and has_line_break(cmd.args["text"]))
+        types = self.only_types(cmd, els, held)
+        if types:
+
+            def is_risky(t: str) -> bool:
+                return bool(SECRET_LIKE.search(t))
+
+        elif sends:
+
+            def is_risky(t: str) -> bool:
+                return risky(SEND_WORDS.sub(" ", t))
+
+        else:
+            is_risky = risky
+
+        recheck = None
+        floor = self.floor(cmd, under, targets, is_risky)
+        if types and cmd.verb in TEXT_VERBS and not floor:
+            secure = next((el for el in els if is_secure(el)), None)
+            floor = f"target is {element_describe(secure)}, a password field" if secure is not None else ""
+        if returns:
+            # A Tab in the text moves focus before its line break presses Return.
+            lands = [] if cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]) else els
+            if keys <= {"return", "shift"} or sends:
+
+                def recheck() -> str:
+                    return self.return_asks(lands, context, app, sends)
+
+                floor = floor or recheck()
+            elif not floor:
+                field = next((el for el in lands if return_may_send(el)), None)
+                if field is not None:
+                    floor = f"the focused element is {element_describe(field)}, where Return may send"
+                elif not lands:
+                    floor = "the focused element is unknown"
+
+        def offline(action: str, text: str) -> str:
+            """The offline check reads words, not the screen: it gets the
+            task only where the target does not say what the line does."""
+            named = bool(under or els)
+            if types:
+                names = " ".join([under, *(n for el in els for n in element_surroundings(el))])
+                return "password" if SECRET_LIKE.search(names if named else text) else ""
+            if returns:
+                # A search only searches. Anywhere else the task counts
+                # (delete, buy, sign in); return_asks has read it for messages.
+                only_searches = bool(els) and all(searches(el) for el in els)
+                return SEND_WORDS.sub(" ", action if only_searches else text)
+            seen = action if named and not is_focus_key(cmd) else text
+            return SEND_WORDS.sub(" ", seen) if sends else seen
+
+        score, ms, backend = await self.risk(cmd, frame, context, under, targets, sends=sends, offline=offline)
+        if score is None:
+            return Verdict("confirm", f"no usable risk score: {backend}", None, ms, backend)
+        if score >= self.threshold:
+            return Verdict("confirm", f"risk {score:.2f} >= {self.threshold}", score, ms, backend)
+        if floor:
+            return Verdict("confirm", floor, score, ms, backend)
+        return Verdict("allow", "", score, ms, backend, passes=passes, recheck=recheck)
+
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
 
@@ -2243,7 +2510,9 @@ class SafetyGate:
         # Holding a key does not ask by itself. With confirmations off,
         # only quit and close shortcuts ask; deny rules still hold.
         if v.action == "allow":
-            again = self.rule_check(cmd)
+            again = self.rule_check(cmd, passes=v.passes)
+            if again is None and v.recheck is not None and (why := v.recheck()):
+                again = Verdict("confirm", why)
             if again is not None and again.action != "allow":
                 v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
         line = self.line_check(cmd)
@@ -2340,6 +2609,8 @@ class SafetyGate:
                     self.held.clear()
                 else:
                     self.held.discard(cmd.args["key"])
+            elif cmd.verb == "open":
+                self.opened = opened_name(str(cmd.args.get("text") or ""))
             self.track_line(cmd)
         return v
 

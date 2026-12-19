@@ -29,6 +29,7 @@ public final class KeyboardLayout {
 
     private var cache: [String: KeyStroke] = [:]
     private var layoutID = ""
+    private var inputMethod = false
     private var warmed = false
     private let lock = NSLock()
     private var observer: NSObjectProtocol?
@@ -78,6 +79,28 @@ public final class KeyboardLayout {
         return cache[char.lowercased()]
     }
 
+    /// The key a person presses for this character, Shift included, or nil when
+    /// the text should go out as it is: no plain key types it on this layout
+    /// (accents, emoji, anything that needs Option), or an input method (Pinyin,
+    /// Hindi transliteration) would turn the keys into something else.
+    public func typedStroke(for ch: Character) -> KeyStroke? {
+        let s = String(ch)
+        let base = stroke(for: s)  // refreshes the table first
+        lock.lock()
+        let composing = inputMethod
+        lock.unlock()
+        return Self.typed(s, base: base, composing: composing)
+    }
+
+    static func typed(_ s: String, base: KeyStroke?, composing: Bool) -> KeyStroke? {
+        guard !composing, let base else { return nil }
+        let shift = Keys.modifierFlags["shift"] ?? 0
+        if s != s.lowercased() {  // the table holds lowercase letters
+            return base.flags == 0 ? KeyStroke(code: base.code, flags: shift) : nil
+        }
+        return base.flags == 0 || base.flags == shift ? base : nil
+    }
+
     /// Key code that types `char` (lowercase) on the current layout, or nil when unavailable.
     public func keyCode(for char: String) -> UInt16? {
         stroke(for: char)?.code
@@ -99,6 +122,10 @@ public final class KeyboardLayout {
     private func refreshOnMain() {
         dispatchPrecondition(condition: .onQueue(.main))
         let kbdType = UInt32(LMGetKbdType())
+        let composing = Self.isInputMethod(TISCopyCurrentKeyboardInputSource()?.takeRetainedValue())
+        lock.lock()
+        inputMethod = composing
+        lock.unlock()
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else {
             lock.lock()
             cache.removeAll()
@@ -130,6 +157,12 @@ public final class KeyboardLayout {
         cache = next
         warmed = true
         lock.unlock()
+    }
+
+    static func isInputMethod(_ source: TISInputSource?) -> Bool {
+        guard let source, let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) else { return false }
+        let type = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue()
+        return !CFEqual(type, kTISTypeKeyboardLayout)
     }
 
     static func buildTable(probe: (UInt16, UInt32) -> String?) -> [String: KeyStroke] {

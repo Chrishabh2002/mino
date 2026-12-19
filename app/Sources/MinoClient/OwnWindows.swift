@@ -31,7 +31,36 @@ public enum OwnWindows {
     public static func snapshot() -> (clickThrough: Set<Int>, takingClicks: [CGRect]) {
         lock.lock()
         defer { lock.unlock() }
-        return (clickThrough, takingClicks.keys.sorted().flatMap { takingClicks[$0] ?? [] })
+        return (clickThrough, yields > 0 ? [] : takingClicks.keys.sorted().flatMap { takingClicks[$0] ?? [] })
+    }
+
+    /// Mino is clicking: the pill and the drawings let clicks through until it
+    /// is done. They sit right under what it clicks, and its own clicks never
+    /// count on them anyway (OverlayPanel.dropsInjected), so the click was lost.
+    private static var yields = 0
+    public static var yielding: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return yields > 0
+    }
+
+    /// Waits for the panels to let go when one takes clicks now (they follow
+    /// at 60 Hz on the main thread).
+    public static func yieldClicks() {
+        lock.lock()
+        yields += 1
+        let wait = takingClicks.values.contains { !$0.isEmpty }
+        lock.unlock()
+        if wait { usleep(40_000) }
+    }
+
+    /// A little later: the window server may still be delivering the click.
+    public static func takeClicksAgain(after delay: Double = 0.08) {
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delay) {
+            lock.lock()
+            yields = max(0, yields - 1)
+            lock.unlock()
+        }
     }
 
     /// The drawing layer's windows and whether frames may show them

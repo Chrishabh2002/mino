@@ -60,6 +60,12 @@ pub struct SessionCreate {
     pub capture: Option<Capture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<bool>,
+    /// Press Return in ordinary fields without asking (owner app only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_return: Option<bool>,
+    /// Send messages without asking (owner app only, with auto_return).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_send: Option<bool>,
     /// Absent: the brain assumes its own OS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,

@@ -138,6 +138,8 @@ class WireGate(SafetyGate):
             confirmations=getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
+            auto_return=getattr(session, "auto_return", False),
+            auto_send=getattr(session, "auto_send", False),
         )
 
         self.held = session.held
@@ -154,6 +156,13 @@ class WireGate(SafetyGate):
         if not isinstance(names, list) or not all(isinstance(k, str) for k in names):
             return set(MODIFIER_KEYS)
         return {_reported_name(k) for k in names}
+
+    def near_apps(self):
+        """The app the client reports in front (name and bundle id) and the
+        shared app, besides what the run opened."""
+        s = self.s
+        names = (s.state.get("frontmost_app"), s.state.get("frontmost_bundle"), getattr(s, "target_app", None))
+        return [*super().near_apps(), *(n for n in names if isinstance(n, str) and n)]
 
     # The gate's own held set holds only keys it approved; the client
     # reports what is really down. After a desync (a reconnect with cmd
@@ -367,8 +376,9 @@ class WireSink(Executor):
 
 # Client refusals the planner can work around. Nothing was posted for any of
 # them, so another turn is safe. A safety denial, a failed post or anything
-# unknown still stops the task, and so does every refusal in Drive mode, where
-# the real pointer and keyboard are in play.
+# unknown still stops the task. In Drive mode, where the real pointer and
+# keyboard are in play, only the refusals in DRIVE_RECOVERIES go on: the client
+# checked the target before it posted, and the next turn looks again.
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 
@@ -384,11 +394,24 @@ RECOVERY_HINTS = {
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
+    "focus_failed": "that field did not take the keyboard, so nothing was typed. Look at the new screenshot, click "
+    "inside the field, then type.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
 }
+DRIVE_RECOVERIES = frozenset(
+    {
+        "covered_element",
+        "element_disabled",
+        "off_target_element",
+        "off_target_app",
+        "open_not_found",
+        "dock_item",
+        "focus_failed",
+    }
+)
 # Direct lines whose target the element table names: pointer lines and #N.
 LANDS_ON_ELEMENT = re.compile(r"^\s*(?:click|double|drag|hold|release|point)\b|#\d", re.I)
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
@@ -404,9 +427,12 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str) or mode not in ("background", "dry-run", "drive"):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = error.split(":")[0].strip()
+    if mode == "drive" and code not in DRIVE_RECOVERIES:
+        return None
+    return RECOVERY_HINTS.get(code)
 
 
 def client_to_session(at, frame):

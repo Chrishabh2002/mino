@@ -150,20 +150,39 @@ struct SettingsView: View {
         }
     }
 
-    var safetySection: some View {
-        Section(header: FormHeader("Safety")) {
+    @ViewBuilder var safetySection: some View {
+        Section(header: FormHeader("Asking first")) {
             Toggle(isOn: $state.confirmRisky) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Ask before sending, deleting, paying or entering a password")
                     Text("Off: Mino asks only before quitting an app or closing a window or tab.").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
-            Stepper(value: $state.countdown, in: 1...10) {
+            // With asking off, Mino already does both: shown on, not to be changed.
+            Toggle(isOn: state.confirmRisky ? $state.autoReturn : .constant(true)) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack { Text("Countdown"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
-                    Text("How long a confirmation waits. If you don't choose Now, Mino does not do it.").font(T.callout).foregroundStyle(P.ink2)
+                    Text("Press Enter by itself")
+                    Text("In searches, addresses and forms. It still asks in chats, in Terminal and in password or payment fields.")
+                        .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
+            .disabled(!state.confirmRisky)
+            Toggle(isOn: state.confirmRisky ? Binding(get: { state.autoReturn && state.autoSend }, set: { state.autoSend = $0 }) : .constant(true)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Send messages by itself")
+                    Text("Chats, emails and posts go out unasked. Payments still ask.")
+                        .font(T.callout).foregroundStyle(P.ink2)
+                }
+            }
+            .disabled(!state.confirmRisky || !state.autoReturn)
+            Stepper(value: $state.countdown, in: AppState.countdowns, step: 5) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack { Text("Countdown"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
+                    Text("How long a question waits. If you don't choose Now, Mino does not do it.").font(T.callout).foregroundStyle(P.ink2)
+                }
+            }
+        }
+        Section(header: FormHeader("Mouse, keyboard and stopping")) {
             Toggle(isOn: $state.driveConsent) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Allow Drive mode")

@@ -272,6 +272,15 @@ import Testing
                           capture: .app, confirmations: false))) as? [String: Any]
         #expect(priv?["capture"] as? String == "app")
         #expect(priv?["confirmations"] as? Bool == false)
+        #expect(screen?["auto_return"] == nil && screen?["auto_send"] == nil)  // off: not sent
+        func auto(_ enter: Bool, _ send: Bool) throws -> [Bool?] {
+            let o = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+                SessionCreate(displays: [d], mode: .background, inputBackend: "ax+pid", autoReturn: enter, autoSend: send))) as? [String: Any]
+            return [o?["auto_return"] as? Bool, o?["auto_send"] as? Bool]
+        }
+        #expect(try auto(true, false) == [true, nil])
+        #expect(try auto(true, true) == [true, true])
+        #expect(try auto(false, true) == [nil, nil])  // sending needs Enter
     }
 
     /// Public #1250: the planner, safety check and speech-to-text a connected

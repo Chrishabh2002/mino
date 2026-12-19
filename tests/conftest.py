@@ -140,7 +140,7 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
             return "deletes"
         return "sends" if any(c <= keys for c in send) else None
 
-    def combo(self, keys: set[str]):
+    def combo(self, keys: set[str], *rest):
         # A gate without a platform takes the OS running the test. When a key
         # combo is a delete or send shortcut on one OS and not on the other
         # (Cmd+Return sends on a Mac; on Windows cmd is the Windows key), the
@@ -160,7 +160,7 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
                     f"a SafetyGate without a platform checks {'+'.join(sorted(keys))}, which asks on one OS "
                     "and not the other: pass platform= and call brain_host.as_brain_host(monkeypatch, platform)"
                 )
-        return original_combo(self, keys)
+        return original_combo(self, keys, *rest)
 
     def checked(self, *args, platform=None, **kw):
         self._test_platformless = platform is None

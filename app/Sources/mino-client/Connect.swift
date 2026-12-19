@@ -27,6 +27,8 @@ enum Connect {
         if capture == .app && args.app == nil { fail("--capture app needs --target-app NAME") }
         cfg.captureMode = capture
         if let c = args.options["confirmations"] { cfg.confirmations = (c != "off") }
+        if let c = args.options["auto-return"] { cfg.autoReturn = (c == "on") }
+        if let c = args.options["auto-send"] { cfg.autoSend = (c == "on") }
         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
         cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
