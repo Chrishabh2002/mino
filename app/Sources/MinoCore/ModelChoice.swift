@@ -49,7 +49,7 @@ public enum ModelChoice {
             return Offer(provider: ready.name, title: "Use \(ready.name)",
                          note: why + " Your \(ready.name) key is already saved.")
         }
-        return Offer(provider: nil, title: "Pick a real model",
+        return Offer(provider: nil, title: p.scripted ? "Pick a real model" : "Set up \(ModelCatalog.service(p.name).title)",
                      note: why + (p.scripted ? "" : " Paste it in Settings > Models, or pick another model."))
     }
 
@@ -66,10 +66,13 @@ public enum ModelChoice {
 
     /// The model a provider starts on when the user connects it: its
     /// benchmark best overall when that passed every safety check, else the
-    /// provider's usual default.
+    /// provider's usual default, unless that one failed a safety check: then
+    /// the first listed model that did not.
     public static func preselectedModel(provider name: String, picks: ModelPicks = .shared) -> String {
         let p = BrainLaunch.provider(named: name)
-        return picks.defaultModel(vendor: p.vendor, fallback: p.defaultModel)
+        let model = picks.defaultModel(vendor: p.vendor, fallback: p.defaultModel)
+        guard picks.unsafe(model) else { return model }
+        return ModelCatalog.service(p.name).models.first { !picks.unsafe($0.id) }?.id ?? model
     }
 
     /// Ollama model names that take images. Kept in step with
@@ -111,7 +114,7 @@ public enum ModelChoice {
         }
         if chatgpt.usable { return (ChatGPTPlan.providerName, BrainLaunch.provider(named: ChatGPTPlan.providerName).defaultModel) }
         for p in keyed where !measured.contains(p.vendor) {
-            let model = preselectedModel(provider: p.name, picks: picks)
+            let model = picks.defaultModel(vendor: p.vendor, fallback: p.defaultModel)
             if let account = p.keyAccount, keySaved(account), !picks.unsafe(model) { return (p.name, model) }
         }
         if let vision = visionModel(ollamaModels) { return ("Local", vision) }

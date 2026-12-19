@@ -1,10 +1,10 @@
 #!/bin/sh
 # Install Mino, the open-source voice and screen agent, in one line:
 #
-#   curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh
+#   curl -fsSL https://chrishabh2002.github.io/mino/install.sh | sh
 #
 # macOS 14+: downloads Mino-macOS.dmg from the latest release of
-# https://github.com/walidboulanouar/freefall, checks it against SHA256SUMS from the same release, copies
+# https://github.com/Chrishabh2002/mino, checks it against SHA256SUMS from the same release, copies
 # Mino.app to /Applications (or ~/Applications when /Applications is not
 # writable), clears the download quarantine flag on that app only, and opens it.
 # Linux: puts the AppImage in ~/.local/bin/mino after the same check.
@@ -20,7 +20,7 @@
 #   MINO_OS, MINO_ARCH   override uname (tests)
 set -eu
 
-REPO='walidboulanouar/freefall'
+REPO='Chrishabh2002/mino'
 DMG_NAME=Mino-macOS.dmg
 APPIMAGE_NAME=Mino-linux-x86_64.AppImage
 MSI_NAME=Mino-windows-x64.msi

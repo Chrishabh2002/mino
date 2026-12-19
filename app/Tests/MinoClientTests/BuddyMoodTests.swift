@@ -113,4 +113,31 @@ import Testing
         let host = NSHostingView(rootView: BuddyView(state: .idle, time: 3, mood: mood))
         #expect(host.fittingSize == CGSize(width: 28, height: 28))
     }
+
+    /// Reported: the companion was too small to see. It is drawn at its size,
+    /// not zoomed, and grows away from the tip: the tip stays on the target.
+    @MainActor
+    @Test(arguments: Theme.Buddy.Size.allCases)
+    func itGrowsFromItsTip(size: Theme.Buddy.Size) throws {
+        #expect(Theme.Buddy.onScreen == .normal && Theme.Buddy.Size.normal.points >= 2 * Theme.Buddy.size)
+        let side = size.points
+        #expect(NSHostingView(rootView: BuddyView(state: .listening, micLevel: 1, time: 3, size: side)).fittingSize == CGSize(width: side, height: side))
+
+        defer { Theme.Buddy.onScreen = .normal }
+        Theme.Buddy.onScreen = size
+        let model = BuddyModel()
+        let rest = Theme.Buddy.restOffset
+        for i in 0...110 {  // settles at its rest place by the pointer
+            model.advance(pointer: CGPoint(x: 150 - rest.width, y: 150 - rest.height), now: 100 + Double(i) / 60)
+        }
+        #expect(abs(model.pose.tip.x - 150) < 0.5 && abs(model.pose.tip.y - 150) < 0.5)
+        let view = OverlayRootView(model: model, origin: .zero, size: CGSize(width: 400, height: 300))
+        let image = try #require(DrawShots.render(view, size: CGSize(width: 400, height: 300), scale: 1))
+        let rep = NSBitmapImageRep(cgImage: image)
+        func alpha(_ x: Int, _ y: Int) -> Double { Double(rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) }
+        let k = side / 28
+        #expect(alpha(150 + Int(2 * k), 150 + Int(2 * k)) > 0.9)  // just inside the tip
+        #expect(alpha(150 + Int(21 * k), 150 + Int(13 * k)) > 0.9)  // near the far edge of the body
+        #expect(alpha(150 - Int(8 * k), 150 - Int(8 * k)) < 0.1)  // nothing past the tip
+    }
 }

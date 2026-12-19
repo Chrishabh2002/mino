@@ -104,7 +104,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
 public enum AgentRoute: Equatable, Sendable {
     /// Switch to this provider now (no key needed).
     case provider(String)
-    /// Open Configure manually with this provider's key field.
+    /// Open Choose an AI model with this provider's key field.
     case manual(String)
 }
 

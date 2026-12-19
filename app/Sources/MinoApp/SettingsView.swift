@@ -21,6 +21,8 @@ struct SettingsView: View {
     }
 
     @ObservedObject var state: AppState
+    /// Taller only for `--shot settings --height`, to see a whole pane.
+    var height: CGFloat = 520
     @ViewState var pane: Pane? = .general
     @StateObject var mic = MicrophonePermission()
     @StateObject var appNotes = AppNotesModel()
@@ -64,12 +66,32 @@ struct SettingsView: View {
             }
         }
         .tint(P.canopy)
-        .frame(width: 700, height: 520)
+        .frame(width: 700, height: height)
+        .onAppear(perform: openRequestedPane)
+        .onChange(of: state.settingsPane) { _, _ in openRequestedPane() }
+    }
+
+    /// The popover asked for one pane (and one AI service in Models).
+    private func openRequestedPane() {
+        guard let wanted = state.settingsPane else { return }
+        pane = wanted
+        state.settingsPane = nil
+        if let service = state.settingsService {
+            browsingService = state.readiness(service).ready ? nil : service
+            state.settingsService = nil
+        }
     }
 
     var general: some View {
         Form {
             Section(header: FormHeader("Behaviour")) {
+                LabeledContent("AI model") {
+                    HStack(spacing: 8) {
+                        Text("\(ModelCatalog.name(state.model, provider: state.provider)), \(ModelCatalog.service(state.provider).title)")
+                            .foregroundStyle(P.ink2).lineLimit(1).truncationMode(.middle)
+                        Button("Change") { pane = .models }
+                    }
+                }
                 LabeledContent("Input mode") {
                     ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 320)
                 }
@@ -85,6 +107,13 @@ struct SettingsView: View {
                     Text("Careful waits for the screen to settle after every step.").font(T.callout).foregroundStyle(P.ink2)
                 }
                 Toggle("Show the buddy", isOn: $state.showBuddy)
+                Picker("Buddy size", selection: $state.buddySize) {
+                    Text("Small").tag(Theme.Buddy.Size.small)
+                    Text("Normal").tag(Theme.Buddy.Size.normal)
+                    Text("Large").tag(Theme.Buddy.Size.large)
+                }
+                .pickerStyle(.segmented)
+                .disabled(!state.showBuddy)
                 Toggle("Follow my cursor when idle", isOn: $state.followCursor)
             }
             Section(header: FormHeader("Drawing on screen")) {
@@ -171,21 +200,6 @@ struct SettingsView: View {
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
-            LabeledContent("Provider and model") {
-                HStack {
-                    Picker("", selection: Binding(get: { state.provider }, set: { name in
-                        state.provider = name
-                        state.model = ModelChoice.preselectedModel(provider: name)
-                        state.brainSettingsChanged()
-                    })) {
-                        ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
-                    }.labelsHidden().frame(width: 110)
-                    TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
-                        .onSubmit { state.brainSettingsChanged() }
-                }
-            }
-            ModelPicksNote(provider: state.provider, model: state.model)
-            ChatGPTPlanRow(state: state)
         }
     }
 
@@ -207,8 +221,12 @@ struct SettingsView: View {
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = "OPENAI_API_KEY"
 
+    /// The AI service shown in Models while it is not in use yet.
+    @ViewState var browsingService: String?
+
     var models: some View {
         Form {
+            ModelChooser(state: state, browsing: $browsingService)
             brainSection
             Section(header: FormHeader("API keys")) {
                 Picker("Key", selection: $keyAccount) {
@@ -388,6 +406,13 @@ struct SettingsView: View {
                 }
                 Text("The language you speak. It goes to speech to text and tells the model how to read your request. Applies to the brain Mino starts.")
                     .font(T.callout).foregroundStyle(P.ink2)
+                Toggle(isOn: $state.earlySpeech) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Start before I let go of the keys")
+                        Text("When you pause, Mino starts turning your words into text while you still hold the talk keys, so it gets to work sooner. With cloud speech, that sends the audio up to 3 extra times, to the same company.")
+                            .font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
             }
             SpeechRecognitionSection(state: state)
             Section(header: FormHeader("Spoken replies")) {

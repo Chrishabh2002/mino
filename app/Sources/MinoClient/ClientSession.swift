@@ -259,6 +259,11 @@ public final class ClientSession {
         overlay?.drawing.store.clear(byUser: true)
     }
 
+    /// The whole screen is shared and no app limits the session: Mino may act
+    /// on any window, what it opens comes to the front, and the front app's
+    /// elements go with the frames.
+    var sharesWholeScreen: Bool { config.captureMode == .screen && config.targetApp == nil }
+
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Mino.capabilities
@@ -266,6 +271,7 @@ public final class ClientSession {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
+        if sharesWholeScreen { c += ["ax.elements.screen", "open.front"] }
         return c
     }
 
@@ -383,6 +389,9 @@ public final class ClientSession {
             }
         }
         brainVerified = true
+        let screenElements = sharesWholeScreen && c.screen_elements == true
+        executor.screenElements = screenElements
+        simulation.screenElements = screenElements
         if config.captureEnabled {
             startCapture()
         } else if config.blankFrames {
@@ -651,11 +660,11 @@ public final class ClientSession {
         // `app` is ignored.
         let target = config.targetApp ?? q.app
         let bound = config.isPrivate ? capturer?.bound : nil
-        let mapping = latest
+        let mapping = latest, visibleOnly = sharesWholeScreen
         let t0 = Date()
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
-            let (name, els) = AXSearch.elements(of: app, mapping: mapping)
+            let (name, els) = AXSearch.elements(of: app, mapping: mapping, visibleOnly: visibleOnly)
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -712,7 +721,7 @@ public final class ClientSession {
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
         events.frame(f)
-        refreshElements(seq: f.seq, mapping: f.mapping)
+        refreshElements(seq: f.seq, mapping: f.mapping, samePicture: f.changedRect?.isEmpty == true)
     }
 
     // MARK: element tables (ax.elements)
@@ -722,15 +731,46 @@ public final class ClientSession {
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
+    /// Whole screen: the front app of the last table, and when it was read.
+    var lastTablePID: pid_t?
+    var lastElementRead = -Double.infinity
+    var elementReadDue = false
+    /// Between tasks the front app is read at most this often: every read
+    /// walks its accessibility tree, on that app's own main thread.
+    static let idleElementInterval = 1.0
 
     /// After each frame, read the target app's element table for it and send
     /// it when it changed (else a short `unchanged` note, so the brain knows
-    /// the table it has still holds for this frame). Only with a target app:
-    /// the table holds that app's elements and nothing else (in Private mode,
-    /// of the process instance the capture is bound to). One read at a time;
-    /// the newest frame waiting goes next.
-    func refreshElements(seq: UInt32, mapping: Mapping) {
-        guard config.targetApp != nil, !stopped else { return }
+    /// the table it has still holds for this frame). With a target app the
+    /// table holds that app's elements and nothing else (in Private mode,
+    /// of the process instance the capture is bound to). With the whole screen
+    /// shared it holds what shows of the app in front, for a brain that takes
+    /// it. One read at a time; the newest frame waiting goes next.
+    func refreshElements(seq: UInt32, mapping: Mapping, samePicture: Bool = false) {
+        guard !stopped else { return }
+        let wholeScreen = config.targetApp == nil
+        if wholeScreen {
+            guard executor.screenElements, AXPermission.trusted else { return }
+            if !planning && !busy && live?.on != true {
+                // Nothing is acting: an unchanged screen keeps its table, and
+                // a changing one (a video) is read once a second.
+                if samePicture, let last = lastTable, lastTablePID != nil, lastTablePID == Apps.frontmost?.processIdentifier {
+                    publishTable(seq: seq, mapping: mapping, entries: last.entries, truncated: false)
+                    return
+                }
+                let wait = Self.idleElementInterval - (clock.now() - lastElementRead)
+                if wait > 0 {
+                    guard !elementReadDue else { return }
+                    elementReadDue = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                        guard let self else { return }
+                        self.elementReadDue = false
+                        if let m = self.latest { self.refreshElements(seq: self.lastFrameSeq, mapping: m) }
+                    }
+                    return
+                }
+            }
+        }
         let bound = capturer?.bound
         if config.isPrivate && bound == nil { return }
         if readingElements {
@@ -739,14 +779,16 @@ public final class ClientSession {
         }
         readingElements = true
         let target = config.targetApp
+        lastElementRead = clock.now()
         axWork.async { [weak self] in
             let t0 = Date()
             let app = AXSearch.app(target: target, bound: bound)
-            let (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            let (entries, truncated) = ElementReader.table(of: app, mapping: mapping, visibleOnly: wholeScreen)
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.readingElements = false
+                self.lastTablePID = app?.processIdentifier
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
                 self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
@@ -905,7 +947,10 @@ public final class ClientSession {
             if let l = try? env.payload(LabelUpdated.self) {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
+                let wasPlanning = planning
                 planning = l.label == "Thinking" || l.label == "Working"
+                // The turn that starts now waits for a table of the newest frame.
+                if planning, !wasPlanning, sharesWholeScreen, let m = latest { refreshElements(seq: lastFrameSeq, mapping: m) }
                 if l.label == "Paused" || l.label == "Listening" {
                     takeoverPending = false
                     halt(nack: nil)

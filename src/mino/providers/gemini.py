@@ -18,6 +18,8 @@ def default_thinking(model: str) -> dict | None:
     reject `minimal` and support `low` as their lowest level. Gemini 2/3 Pro
     models keep defaults.
     """
+    if model.startswith("gemini-helium"):  # no version in the name; thinks at "high" unless told
+        return {"thinkingLevel": "minimal"}
     m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model)
     major = int(m.group(1)) if m else 2
     minor = int(m.group(2)) if m and m.group(2) is not None else 0

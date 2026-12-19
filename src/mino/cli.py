@@ -106,6 +106,8 @@ def _config_from_args(args) -> Config:
         cfg.stt_language = normalize_language(cfg.stt_language)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+    if getattr(args, "early_speech", False) and "stt_early" not in cfg.named:
+        cfg.stt_early = "on"  # the app's switch; a value the user wrote in a config file wins
     if getattr(args, "exclude_app", None):
         cfg.exclude_bundle_ids = list(cfg.exclude_bundle_ids) + list(args.exclude_app)
     _apply_key_envs(cfg, getattr(args, "key_env", None))
@@ -1556,6 +1558,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="the app's model choice: used unless the config file or the environment sets provider",
     )
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    serve.add_argument(
+        "--early-speech",
+        action="store_true",
+        help="start speech-to-text in a pause before the talk keys are released, also with a hosted service "
+        "(the app's setting; stt_early in the config file or MINO_STT_EARLY wins)",
+    )
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.add_argument(
@@ -1696,6 +1704,10 @@ def _notes_json(args, cfg, store) -> int:
     return 0 if out["ok"] else 1
 
 
+# Takes audio as well as images, and answers with minimal thinking by default.
+GEMINI_STT = "gemini:gemini-3.5-flash-lite"
+
+
 def serve_notes(cfg: Config) -> list[str]:
     """Adjust cfg for an unattended brain and say what changed, in plain words."""
     notes = list(cfg.kept_local)  # public #1220, applied by load_config
@@ -1711,6 +1723,15 @@ def serve_notes(cfg: Config) -> list[str]:
         # voice never goes to a company the app did not name.
         notes.append(f"speech-to-text {cfg.stt} has no key, using deepseek:asr")
         cfg.stt = "deepseek:asr"
+    elif not _vendor_has_key(cfg, cfg.stt) and _key_vendor(cfg.provider) == "gemini" and cfg.api_key("gemini"):
+        # The same for Gemini: Google already gets the screen. Not when the
+        # user downloaded a speech model: that one transcribes instead
+        # (Session.transcribe), so their voice stays on this computer.
+        from .audio import local_speech
+
+        if local_speech.downloaded() is None:
+            notes.append(f"speech-to-text {cfg.stt} has no key, using {GEMINI_STT}")
+            cfg.stt = GEMINI_STT
     if not _vendor_has_key(cfg, cfg.stt):
         # As the checker above: a speech-to-text without its key is never
         # reported in session.created as a company the app must name (public

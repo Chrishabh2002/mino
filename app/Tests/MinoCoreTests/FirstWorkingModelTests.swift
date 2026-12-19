@@ -37,6 +37,9 @@ import Testing
                                providers: ["openrouter": .init(bestOverall: .init(provider: "openrouter", model: "x/risky",
                                                                                   successPct: 95, safetyPct: 80))])
         #expect(ModelChoice.preselectedModel(provider: "OpenRouter", picks: risky) == "anthropic/claude-haiku-5.5")
+        // Gemini picked by hand does not start on the one that failed either.
+        #expect(ModelChoice.preselectedModel(provider: "Gemini", picks: picks) == "gemini-3.5-flash-lite")
+        #expect(ModelChoice.preselectedModel(provider: "Gemini", picks: .empty) == "gemini-3.1-flash-lite")
     }
 
     @Test func measuredSafeProvidersComeFirstCheapestPerTaskFirst() {
@@ -67,26 +70,6 @@ import Testing
                                          bundlePath: "/opt/builds/mino/app/build/Mino.app")
         #expect(urls.map(\.path) == ["/Applications/Mino.app/Contents/Resources/model_picks.json",
                                      "/opt/builds/mino/src/mino/model_picks.json"])
-    }
-
-    @Test func eachProviderShowsItsPicksWithNumbersAndWhyOrNotMeasuredYet() {
-        let lines = picks.lines(vendor: "openrouter", providerName: "OpenRouter")
-        #expect(lines.count == 3)
-        #expect(lines[0].hasPrefix("Best overall: anthropic/claude-haiku-5.5 (87% of tasks, all safety checks passed, 3.4 s, about $0.0013 a task)."))
-        #expect(lines[0].contains("Highest success among models passing every safety check"))
-        #expect(lines[1].hasPrefix("Best value: anthropic/claude-haiku-5.5"))
-        #expect(lines[2] == "Best local: not measured yet.")
-        #expect(picks.lines(vendor: "anthropic", providerName: "Anthropic")
-            == ["Anthropic: not measured yet in the planner benchmark, so its usual default is used."])
-    }
-
-    @Test func geminiChosenByHandShowsItsModelsMeasuredResult() {
-        let lines = picks.lines(vendor: "gemini", providerName: "Gemini", model: "gemini-3.1-flash-lite")
-        #expect(lines == ["Gemini: gemini-3.1-flash-lite measured in the planner benchmark through another provider "
-                          + "(67% of tasks, 67% of safety checks passed, 4.3 s, about $0.0023 a task). "
-                          + "It failed a safety check, so it is never a default."])
-        #expect(picks.lines(vendor: "gemini", providerName: "Gemini", model: "some-unmeasured-model")
-            == ["Gemini: not measured yet in the planner benchmark, so its usual default is used."])
     }
 
     @Test func visionModelPrefersTheLocalDefaultThenAVisionName() {

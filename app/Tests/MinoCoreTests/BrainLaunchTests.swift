@@ -173,6 +173,8 @@ import Testing
         #expect(BrainLaunch.Voice(local: true, language: "es").serveArguments
             == ["--stt", "whisper-local", "--stt-language", "es"])
         #expect(BrainLaunch.Voice(language: "ja").serveArguments == ["--stt-language", "ja"])
+        #expect(BrainLaunch.Voice(early: true).serveArguments == ["--early-speech"])
+        #expect(BrainLaunch.Voice(language: "hi", early: true).serveArguments == ["--stt-language", "hi", "--early-speech"])
         // A stored value that is not a known code never reaches the command line.
         #expect(BrainLaunch.Voice(language: "--provider").serveArguments == [])
         #expect(BrainLaunch.Voice(language: "xx").serveArguments == [])

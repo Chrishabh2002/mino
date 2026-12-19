@@ -205,6 +205,9 @@ final class AppState: ObservableObject {
             captureChanged(oldValue != drawingsVisible)
         }
     }
+    @Published var buddySize: Theme.Buddy.Size {
+        didSet { defaults.set(buddySize.rawValue, forKey: "buddySize"); Theme.Buddy.onScreen = buddySize }
+    }
     @Published var cursorSpeed: Theme.Buddy.Speed {
         didSet { defaults.set(cursorSpeed.rawValue, forKey: "cursorSpeed"); Theme.Buddy.speed = cursorSpeed }
     }
@@ -248,6 +251,15 @@ final class AppState: ObservableObject {
     @Published var voiceLocal: Bool { didSet { defaults.set(voiceLocal, forKey: "voiceLocal") } }
     /// Spoken language, ISO 639-1 ("" = detect).
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
+    /// Settings > Voice: speech to text starts in a pause while the talk keys
+    /// are still held, so the plan starts sooner after they are released.
+    @Published var earlySpeech: Bool {
+        didSet {
+            guard earlySpeech != oldValue else { return }
+            defaults.set(earlySpeech, forKey: "earlySpeech")
+            brainSettingsChanged()
+        }
+    }
     /// How much pointer motion counts as "you took control" in Drive and Dry-run.
     @Published var pointerTolerance: PointerTolerance {
         didSet {
@@ -384,6 +396,13 @@ final class AppState: ObservableObject {
     var keyIsSaved: (String) -> Bool = { AppState.keyPresence.has($0) }
     /// Remembered for a few seconds: the popover's model card asks on every redraw.
     static let keyPresence = KeyPresence(lookup: { KeychainStore.has(account: $0) })
+    /// The key check's network: an ephemeral session (no cookies, no cache); replaced in tests.
+    var sendKeyCheck: (URLRequest) async -> Int? = { request in
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (_, response) = try? await session.data(for: request) else { return nil }
+        return (response as? HTTPURLResponse)?.statusCode
+    }
     /// This app's own grants, read without prompting; replaced in tests.
     var readPermissions: () -> InputReadiness.Permissions = { PermissionsModel.current }
     /// Models Ollama has pulled on this Mac (loopback only, no proxy); replaced in tests.
@@ -502,6 +521,7 @@ final class AppState: ObservableObject {
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
+        buddySize = Theme.Buddy.Size(rawValue: d.string(forKey: "buddySize") ?? "") ?? .normal
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
@@ -512,6 +532,7 @@ final class AppState: ObservableObject {
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = d.bool(forKey: "voiceLocal")
         voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
+        earlySpeech = d.object(forKey: "earlySpeech") as? Bool ?? true
         // Answers are written on screen; speaking them is opt-in (off until turned on).
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
         voiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
@@ -531,6 +552,7 @@ final class AppState: ObservableObject {
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
+        Theme.Buddy.onScreen = buddySize
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
     }
@@ -550,7 +572,9 @@ final class AppState: ObservableObject {
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
+    var brainArguments: [String] {
+        BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel, early: earlySpeech).serveArguments
+    }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -871,9 +895,85 @@ final class AppState: ObservableObject {
             useDemoModel()
         } else {
             provider = name
-            model = ModelChoice.preselectedModel(provider: name)
+            model = startingModel(provider: name)
         }
         applyBrainSettings()
+    }
+
+    /// One exact model (Settings > Models, the popover's model menu): the
+    /// same rules as `chooseModel`, applied once. An empty id is ignored.
+    func chooseModel(_ name: String, model id: String) {
+        let name = BrainLaunch.provider(named: name).name
+        let id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return }
+        rememberModel(id, provider: name)
+        guard provider != name || model != id else { return }
+        if name == ChatGPTPlan.providerName || name == "Demo" { chooseModel(name); return }
+        providerPickedForMe = false
+        provider = name
+        model = id
+        applyBrainSettings()
+    }
+
+    /// The model a provider starts on when it is picked: the user's last one
+    /// there, else the preselected one; for Ollama, one that is really pulled.
+    func startingModel(provider name: String) -> String {
+        let model = lastModel(provider: name) ?? ModelChoice.preselectedModel(provider: name)
+        guard name == "Local", let pulled = ollamaModels, !pulled.contains(model) else { return model }
+        return ModelChoice.visionModel(pulled) ?? model
+    }
+
+    func rememberModel(_ id: String, provider name: String) {
+        objectWillChange.send()
+        defaults.set(id, forKey: "lastModel.\(name)")
+    }
+
+    /// The model the user last picked by hand for a provider, so going back
+    /// to it does not lose the choice.
+    func lastModel(provider name: String) -> String? {
+        defaults.string(forKey: "lastModel.\(name)").flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Settings opens on this pane, and Models on this service, once (the
+    /// popover's model menu, "Pick a real model").
+    @Published var settingsPane: SettingsView.Pane?
+    @Published var settingsService: String?
+
+    func readiness(_ name: String) -> ModelCatalog.Readiness {
+        let elsewhere = localBaseURL.flatMap { URL(string: $0)?.host }.map { !Disclosure.isLoopback(host: $0) } ?? false
+        return ModelCatalog.readiness(name, keySaved: keyIsSaved, chatgpt: chatgptSignIn, ollama: ollamaModels,
+                                      localElsewhere: elsewhere)
+    }
+
+    /// The vision models Ollama has on this Mac, nil before it was asked.
+    @Published var ollamaModels: [String]?
+
+    /// Asks Codex and Ollama what is there, for the lists of AI services.
+    func refreshReadiness() {
+        if chatgptSignIn == .unchecked { checkChatGPTPlan() }
+        listOllamaModels { [weak self] models in
+            let vision = models.filter { ModelChoice.visionModel([$0]) != nil }
+            if self?.ollamaModels != vision { self?.ollamaModels = vision }
+        }
+    }
+
+    /// Asks the company whether a pasted key works: one free request, no
+    /// screenshot. It goes where the brain will send that key, so a custom
+    /// base URL (a gateway) is asked instead when one is set. Nothing is saved.
+    func checkKey(provider name: String, key: String) async -> KeyCheck.Verdict {
+        let base = KeyCheck.vendor(provider: name).flatMap { brainBaseURL(vendor: $0) }
+        let cleartext = ProcessInfo.processInfo.environment["MINO_ALLOW_CLEARTEXT_BASE_URL"] == "1"
+        return await KeyCheck.check(provider: name, key: key, baseURL: base, allowCleartext: cleartext, send: sendKeyCheck)
+    }
+
+    /// Who receives data with this provider, from the same rule as the
+    /// disclosure (the Live model counts only while Live is on).
+    func dataLine(_ name: String) -> String {
+        let used = name == provider ? model : startingModel(provider: name)
+        let r = Disclosure.recipients(provider: name, model: used, liveProvider: live ? LiveProviders.forApp(liveProvider) : nil,
+                                      openAIKey: keyIsSaved("OPENAI_API_KEY"),
+                                      localBaseURL: localBaseURL, voiceLocal: voiceStaysLocal)
+        return r.isEmpty ? "Data stays on this Mac" : "Data goes to \(Disclosure.list(r))"
     }
 
     func failPending(_ why: String) {

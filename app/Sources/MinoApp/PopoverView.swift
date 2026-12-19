@@ -65,6 +65,12 @@ struct PopoverView: View {
         .background(P.surface.opacity(Theme.Accessibility.reduceTransparency ? 1 : 0))
     }
 
+    /// Settings, on Models.
+    private func openModels() {
+        state.settingsPane = .models
+        openSettings()
+    }
+
     private var activity: some View {
         VStack(spacing: 0) {
             if let a = state.answer {
@@ -119,9 +125,9 @@ struct PopoverView: View {
             }
             .accessibilityElement(children: .combine)
             HStack(spacing: 10) {
-                Button(offer.title) { if !state.acceptModelOffer() { openSettings() } }.buttonStyle(PrimaryButton())
+                Button(offer.title) { if !state.acceptModelOffer() { openModels() } }.buttonStyle(PrimaryButton())
                 if offer.provider != nil {
-                    Button("Other models") { openSettings() }.buttonStyle(LinkButton())
+                    Button("Other models") { openModels() }.buttonStyle(LinkButton())
                 }
             }
         }
@@ -248,7 +254,8 @@ struct PopoverView: View {
 
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
-            liveToggle.padding(.bottom, 3)
+            liveToggle
+            ModelMenuRow(state: state, openModels: openModels).padding(.top, 2).padding(.bottom, 3)
             ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
             Text(BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide
                  ? "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."

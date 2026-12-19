@@ -209,17 +209,46 @@ public enum Apps {
 
     /// The app that owns the on-screen window under a global point.
     public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> pid_t? {
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
-        }
-        for w in info {
-            guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
-                let pid = w[kCGWindowOwnerPID as String] as? pid_t, !excluding.contains(pid),
-                let b = w[kCGWindowBounds as String] as? [String: CGFloat]
-            else { continue }
-            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-            if r.contains(p) { return pid }
+        topWindow(windowRows(), at: p, front: frontmost?.processIdentifier, excluding: excluding)?.pid
+    }
+
+    /// Every on-screen window, front to back (CGWindowListCopyWindowInfo).
+    static func windowRows() -> [[String: Any]] {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
+    /// The window a click at `p` is meant for: an ordinary window (layer 0),
+    /// or a raised one of the app in front (its open menu, popover or panel),
+    /// which can hang over another app's window. Raised windows of other apps
+    /// do not count: the Dock's and many overlays cover the whole screen and
+    /// let clicks through.
+    static func topWindow(_ rows: [[String: Any]], at p: CGPoint, front: pid_t?, excluding: Set<pid_t> = []) -> (pid: pid_t, bounds: CGRect)? {
+        for w in rows {
+            guard let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, !excluding.contains(pid),
+                  layer == 0 || (pid == front && (1...popUpMenuLayer).contains(layer)),
+                  let b = bounds(w), b.contains(p) else { continue }
+            if layer != 0, let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
+            return (pid, b)
         }
         return nil
+    }
+
+    /// kCGPopUpMenuWindowLevel: menus, the highest level an app's own controls use.
+    static let popUpMenuLayer = 101
+
+    static func bounds(_ row: [String: Any]) -> CGRect? {
+        guard let b = row[kCGWindowBounds as String] as? [String: Any] else { return nil }
+        func n(_ k: String) -> CGFloat { CGFloat((b[k] as? NSNumber)?.doubleValue ?? 0) }
+        return CGRect(x: n("X"), y: n("Y"), width: n("Width"), height: n("Height"))
+    }
+
+    /// The Dock's element under a point: an icon, or the bar between icons.
+    /// The Dock's window covers the whole screen, so only Accessibility can
+    /// tell a Dock icon from the app window beside it.
+    static func dockElement(at p: CGPoint) -> AXNode? {
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier,
+              let hit = AXNode.systemWide.element(at: p), hit.pid == dock, hit.role != "AXApplication" else { return nil }
+        return hit
     }
 }

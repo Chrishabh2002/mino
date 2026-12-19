@@ -45,9 +45,21 @@ public enum AXSearch {
         role == "AXTextField" && subrole == "AXSearchField" ? "AXSearchField" : role
     }
 
-    public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
-        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
-        return (name, found.map(\.1))
+    /// `visibleOnly` (the whole screen is shared): leave out what another
+    /// window covers. Live clicks at the middle of what it finds here, and a
+    /// button in a window behind sent that click to the window on top of it.
+    public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000,
+                                visibleOnly: Bool = false) -> (String?, [AXElementInfo]) {
+        guard visibleOnly, let pid = a?.processIdentifier else {
+            let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
+            return (name, found.map(\.1))
+        }
+        let (name, found) = collect(of: a, mapping: mapping, limit: limit * 3, maxNodes: maxNodes)
+        let sight = WindowSight(pid: pid, rows: Apps.windowRows())
+        let seen = found.filter { node, info in
+            sight.shows(node.frame.map { CGPoint(x: $0.midX, y: $0.midY) }, layer: info.layer) { node.node(kAXWindowAttribute)?.frame }
+        }
+        return (name, seen.prefix(limit).map(\.1))
     }
 
     /// The walk behind `elements` and the element table (`ElementReader`):
@@ -65,7 +77,10 @@ public enum AXSearch {
         // inherits (ElementContext), for the brain's safety gate, and the
         // open container it sits in (`layer`).
         // The last field is true only for an open container's own entry.
-        var stack: [(AXNode, String, String, String?, Bool)] = windows.map { ($0, "", "", nil, false) }
+        // Windows are listed front to back and the stack is read from its end:
+        // reversed, so the front window is walked first and the caps never
+        // leave it out for one behind it.
+        var stack: [(AXNode, String, String, String?, Bool)] = windows.reversed().map { ($0, "", "", nil, false) }
         // An open container starts with the dialog text of the dialog it sits
         // in (a popover in a "Delete account?" dialog window), as it would
         // have had walked from its window: the gate reads it.

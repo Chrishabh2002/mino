@@ -83,7 +83,8 @@ def _pick(vendor: str, kind: str, data: dict | None = None) -> dict | None:
 
 
 def _short(model: str) -> str:
-    return model.rsplit("/", 1)[-1].lower()
+    """The model without its company; OpenRouter writes Anthropic's claude-haiku-5-5 with a dot."""
+    return model.rsplit("/", 1)[-1].lower().replace(".", "-")
 
 
 def unsafe(model: str, data: dict | None = None) -> bool:

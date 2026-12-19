@@ -130,6 +130,28 @@ public final class Executor {
         return ("off_target_window: blocked by another app's window", name.map { "Blocked by \($0)" } ?? "Blocked by another window")
     }
 
+    /// The whole screen is shared and the brain takes the front app's element
+    /// tables: element commands act on the app the table was read from, with
+    /// no target app. Set by the session.
+    public var screenElements = false
+    /// Nothing limits this session to one app, so what Background opens comes
+    /// to the front. Left behind, it was invisible in the screenshot and the
+    /// next click landed in the window that covered it.
+    var opensInFront: Bool { mode == .drive || (mode == .background && targetApp == nil) }
+    /// The app whose window a click at a point reaches. Replaceable in tests.
+    public lazy var windowOwner: (CGPoint) -> pid_t? = { [ownPID] p in Apps.pidAt(p, excluding: [ownPID]) }
+
+    /// What a click on the Dock did.
+    public enum DockClick: Equatable { case notDock, pressed(app: String?), refused }
+    /// Press the Dock icon under a point. Events posted to one process never
+    /// reach the Dock: the click went to the window beneath it. `press` false
+    /// only says whether the point is on the Dock. Replaceable in tests.
+    public var dockClick: (_ at: CGPoint, _ press: Bool) -> DockClick = { p, press in
+        guard let hit = Apps.dockElement(at: p) else { return .notDock }
+        guard press, hit.role == "AXDockItem", hit.perform(kAXPressAction) else { return .refused }
+        return .pressed(app: (hit.attr("AXURL") as? URL).flatMap { $0.pathExtension == "app" ? $0.path : nil })
+    }
+
     /// The real pointer (Quartz points), where a press without a point lands.
     public var pointerLocation: () -> (x: Double, y: Double) = {
         let p = CGEvent(source: nil)?.location ?? .zero
@@ -232,7 +254,7 @@ public final class Executor {
         if let name = targetApp {
             return Apps.find(name)?.processIdentifier
         }
-        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
+        if let p = point, let pid = windowOwner(p) { return pid }
         if let path = launchingPath {
             // A Background `open` of an app still launching: its keys wait for
             // it, and never go to the app used before or the one in front.
@@ -426,6 +448,7 @@ public final class Executor {
             break
         }
 
+        if targetApp == nil, preferAX, let p = cursor, let out = onDock(cmd, at: p, planned: planned) { return out }
         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
@@ -474,6 +497,26 @@ public final class Executor {
         var observed: [String: String] = ["pid": String(pid)]
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+    }
+
+    /// A click on the Dock presses its icon; any other mouse action there is
+    /// refused, since it would reach the window beneath. Nil: not the Dock.
+    func onDock(_ cmd: Command, at p: CGPoint, planned: [OSEvent]) -> ExecOutcome? {
+        var press = false
+        switch cmd {
+        case .click(_, _, let button, _): press = button == .left && held.isEmpty
+        case .double, .drag, .scroll: break
+        default: return nil
+        }
+        let t = clock.now()
+        switch dockClick(p, press) {
+        case .notDock: return nil
+        case .refused:
+            return ExecOutcome(ok: false, error: "dock_item: only a click works on the Dock", via: "none", planned: planned, cursor: p)
+        case .pressed(let app):
+            if let app { aimKeys(atApp: app) }
+            return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: ["role": "AXDockItem"], planned: planned, cursor: p)
+        }
     }
 
     /// Press a button-like element, or focus a text element.
@@ -706,7 +749,8 @@ public final class Executor {
     }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
-    /// bring it forward (drive); background opens without taking focus.
+    /// bring it forward (`opensInFront`); with one shared app, background
+    /// opens without taking focus.
     /// Returns an error string or nil. Replaceable in tests.
     public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
         let ws = NSWorkspace.shared
@@ -758,9 +802,10 @@ public final class Executor {
     }
 
     /// `open "name"`: no input events. Dry-run resolves and reports only.
-    /// Background opens without bringing anything forward; drive brings it
-    /// forward. A session with a target app opens only that app. Drive
-    /// reports only the opened app's display name for verification.
+    /// What opens comes to the front, so the next screenshot shows it and
+    /// clicks land in it; only a Background session limited to one app leaves
+    /// it behind, and that session opens only that app. Drive reports only the
+    /// opened app's display name for verification.
     func open(_ name: String) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
@@ -800,39 +845,72 @@ public final class Executor {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
         let t = clock.now()
-        if let err = performOpen(target, mode == .drive) { return fail(err) }
-        // Background opens without bringing the app forward, so nothing says
-        // where the next keys go: a `press cmd+l` straight after `open
-        // "Safari"` came back as no_target_app, or went to the app used before.
-        // The app just opened is now the one that receives pointless commands
-        // (keys, typing) until a click names another.
+        if let err = performOpen(target, opensInFront) { return fail(err) }
+        var observed = ["open": kind]
+        // Background posts keys to one process, and nothing says which one
+        // after an open: a `press cmd+l` straight after `open "Safari"` came
+        // back as no_target_app, or went to the app used before. The app just
+        // opened (a link's browser, a folder's Finder) is now the one that
+        // receives pointless commands (keys, typing) until a click names another.
         if mode == .background, held.isEmpty {
-            launchingPath = nil
+            let path: String?
             switch target {
-            case .app(let path):
-                // NSWorkspace's list of running apps catches up on the main
-                // run loop, after the launch completes: an app that was not
-                // running can be missing from it here. Keys then went to the
-                // app in front ("open calculator and add 2 and 2" typed into
-                // Finder, public benchmark). Its keys wait for it instead.
-                if let pid = runningPID(path) {
-                    lastPID = pid
-                } else {
-                    lastPID = nil
-                    launchingPath = path
-                }
-            case .link(let url, let browser):
-                // A following key must not go to the app used before the link.
-                lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
-            case .folder: break
+            case .app(let p): path = p
+            case .link(let url, let browser): path = (browser ?? defaultHandler(url))?.path
+            case .folder: path = opensInFront ? Self.finderPath : nil
+            }
+            if let path {
+                aimKeys(atApp: path)
+                if opensInFront, waitInFront(path) { observed["front"] = "yes" }
+            } else if case .link = target {
+                lastPID = nil  // never the app used before the link
+                launchingPath = nil
             }
         }
-        var observed = ["open": kind]
         if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
            let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
             observed["opened_app"] = app.localizedName
         }
         return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
+    }
+
+    static let finderPath = "/System/Library/CoreServices/Finder.app"
+
+    /// Keys and typing go to this app from now on. NSWorkspace's list of
+    /// running apps catches up on the main run loop, after the launch
+    /// completes: an app that was not running can be missing from it here.
+    /// Keys then went to the app in front ("open calculator and add 2 and 2"
+    /// typed into Finder, public benchmark). Its keys wait for it instead.
+    func aimKeys(atApp path: String) {
+        lastPID = runningPID(path)
+        launchingPath = lastPID == nil ? path : nil
+    }
+
+    /// Bring a running app forward when the open alone did not. Replaceable in tests.
+    public var activateApp: (pid_t) -> Void = { pid in
+        DispatchQueue.main.async { NSRunningApplication(processIdentifier: pid)?.activate(options: []) }
+    }
+    /// How long a Background open waits for its app to be in front.
+    public var openFrontWait: TimeInterval = 1.5
+
+    /// True once the app at `path` is in front. The brain's next screenshot
+    /// then shows it, and not the window the user was in before.
+    func waitInFront(_ path: String) -> Bool {
+        let start = Date(), deadline = start.addingTimeInterval(openFrontWait)
+        var asked = false
+        while true {
+            if let pid = runningPID(path) {
+                lastPID = pid
+                launchingPath = nil
+                if frontmostPID() == pid { return true }
+                if !asked, Date().timeIntervalSince(start) >= min(0.3, openFrontWait) {
+                    asked = true
+                    activateApp(pid)
+                }
+            }
+            if !(Date() < deadline) { return false }  // `<` only: see #1167
+            usleep(30_000)
+        }
     }
 
     // MARK: - copy X Y W H
@@ -893,6 +971,9 @@ public final class Executor {
     /// Dry-run only re-reads it. Otherwise the AX action comes first; when the
     /// element has none, the command falls back to a click or typed keys at
     /// the element (the same path, and checks, as pixel commands).
+    /// With no target app (`screenElements`) it acts on the app the table was
+    /// read from, and refuses an element another window covers now
+    /// (`covered_element`): nobody would see what it did.
     /// `axOnly` (the brain's fast safety path): never fall back to a click or
     /// typed keys at the element's centre when AX focus or press fails;
     /// refuse with `ax_focus_failed` instead, so the brain checks the line
@@ -907,12 +988,20 @@ public final class Executor {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
-        guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+        let pid: pid_t
+        if let name = targetApp {
+            guard let p = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+            pid = p
+        } else {
+            guard screenElements, expected.pid > 0, expected.pid != ownPID else { return fail("no_target_app") }
+            pid = expected.pid
+        }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
+        if targetApp == nil, let p = center, windowOwner(p) != pid { return fail("covered_element") }
         if cmd.isShow {
             // Re-read and checked like any element line; then only shown.
             var out = ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: node.summary, cursor: center)

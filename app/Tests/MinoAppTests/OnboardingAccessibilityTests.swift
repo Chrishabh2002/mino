@@ -78,7 +78,7 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = [
     .agent: ["Step 1 of 3: Agent", "Pick your agent", "See it work first: try scroll down", "Signed in on this Mac", "Use ChatGPT", "Check again",
-             "Configure manually", "Just looking? Use the Demo model", "Skip", "Continue"],
+             "Choose an AI model", "Just looking? Use the Demo model", "Skip", "Continue"],
     .share: ["Step 1 of 3: Agent, what is sent", "What is sent, and to whom", "Mino sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "Back", "I understand"],
     .permissions: ["Step 2 of 3: Permissions", "Let Mino see, hear and act", "Accessibility: ", "Screen Recording: ",
@@ -129,7 +129,7 @@ let expectedLabels: [OnboardingStep: [String]] = [
 @Test func theAgentPageOffersSignedInAccountsBeforeManualSetup() async {
     let state = onboardingState()
     var labels = await spoken(.agent, state).map(\.label)
-    #expect(labels.contains("Use ChatGPT") && labels.contains("Configure manually"))
+    #expect(labels.contains("Use ChatGPT") && labels.contains("Choose an AI model"))
     // Folded while an account is signed in and no key is saved: no key field yet.
     #expect(!labels.contains("OpenAI API key"))
     // Nothing signed in: the manual setup is open, with the checked key field.

@@ -1,6 +1,8 @@
-"""Instant commands: a small English grammar matched before any model call.
+"""Instant commands: a small grammar, mostly English, matched before any model call.
 
     open <app or folder>       -> open "<name>"
+    <known app or site> kholo | open karo | chalu karo, launch | start | go to <known name>
+                               -> open "<name>"   (Hinglish and Hindi; names in sites.py only)
     scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
@@ -16,6 +18,8 @@
     type <text>                -> type "<text>"
     again | a little more      -> within 15 s of a scroll: the same scroll
                                   (a little more: half of it)
+    neeche scroll karo, wapas jao, naya tab kholo, click karo, enter dabao ...
+                               -> the same in Hindi and Hinglish (mino/hinglish.py)
     another page | one more page -> the same scroll again within 15 s, else one page down
 
 A match becomes ordinary command lines. The session runs them through the
@@ -33,6 +37,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from . import hinglish, sites
 from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
@@ -51,6 +56,21 @@ MAX_PAGES = 10
 _TASKY = re.compile(
     r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]", re.I
 )
+# "Open X" said another way. Only names in sites.py count: "gaana chalao" (play
+# a song), "naya tab kholo" or "go to the next page" are tasks for the model.
+_OPEN_VERB = (
+    r"(?:khol(?:o|\s*do|\s*de|\s*dena|\s*dijiye|na|iye)?|(?:open|start|chalu|launch)\s*(?:karo|kar\s*do|kar\s*de|kar\s*dena|karna|kar\s*dijiye|kijiye|kar)"
+    r"|खोल(?:ो|\s*दो|ना|िए|\s*दीजिए)?|(?:ओपन|चालू|स्टार्ट)\s*(?:करो|कर\s*दो|करना|कीजिए))"
+)
+_FILLER = r"(?:zara|jara|please|plz|pls|bhai|yaar|yar|na|ji|mera|meri|mere|ज़रा|जरा|प्लीज़|प्लीज|मेरा|मेरी)"
+_NAME_THEN_OPEN = re.compile(
+    rf"^(?:{_FILLER}\s+)*(.+?)(?:\s+(?:ko|को))?\s+(?:{_FILLER}\s+)*{_OPEN_VERB}(?:\s+{_FILLER})*$", re.I
+)
+_OPEN_THEN_NAME = re.compile(
+    rf"^(?:{_FILLER}\s+)*(?:{_OPEN_VERB}|open\s+up|launch|start|fire\s+up|bring\s+up)\s+(?:{_FILLER}\s+)*(?:the\s+|my\s+)?(.+)$",
+    re.I,
+)
+_GO_TO_SITE = re.compile(r"^(?:go\s+to|visit|take\s+me\s+to)\s+(?:the\s+)?(.+)$", re.I)
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 _POLITE = re.compile(r"^(?:please\s+|hey\s+mino[,\s]+|mino[,\s]+|can you\s+|could you\s+)+", re.I)
@@ -161,6 +181,39 @@ _REPEAT = re.compile(
 )
 
 
+# Words for something on the screen, not for an app: "open the second email",
+# "open the top result". The model looks for it there; asking the client for an
+# app of that name only answered "no app or folder by that name".
+_ON_SCREEN = re.compile(
+    r"^(?:first|second|third|fourth|fifth|last|latest|top|bottom|next|previous|other|same)\b"
+    r"|\b(?:links?|button|menu|results?|comments?|conversation|attachment|notifications?|profile|playlist)$",
+    re.I,
+)
+
+
+def spoken_open(text: str, platform: str | None = None) -> str | None:
+    """The known app, folder or website `text` asks to open, as `open` takes
+    it: "youtube kholo", "chrome open karo", "launch Spotify", "go to
+    YouTube". None for anything else, including names sites.py does not have."""
+    s = unicodedata.normalize("NFC", text).strip().rstrip(" .!।").strip()
+    if not s or len(s) > 2 * MAX_OPEN_CHARS:
+        return None
+    name = None
+    for pattern in (_NAME_THEN_OPEN, _OPEN_THEN_NAME):
+        m = pattern.match(s)
+        if m and sites.known(m.group(1)):
+            name = m.group(1).strip()
+            break
+    else:
+        m = _GO_TO_SITE.match(s)
+        if m and sites.site(m.group(1)):  # "go to settings" is a page in the app in front
+            name = m.group(1).strip()
+    if name is None:
+        return None
+    # The table's app names are the Mac's.
+    return sites.plain_name(name) if resolve_platform(platform) == "macos" or not name.isascii() else name
+
+
 class InstantError(ValueError):
     """A matched command that cannot run here; the message is for the user."""
 
@@ -238,6 +291,11 @@ def match(
     s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None
+    if name := spoken_open(s, platform):
+        return Intent("open", text=name)
+    # Quoted words are text to act on, in any language.
+    if not any(q in s for q in "\"'“”‘«»"):
+        s = hinglish.to_english(s) or s  # "neeche scroll karo" is "scroll down"
     low = s.lower()
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
@@ -287,6 +345,7 @@ def match(
             or _ARTICLE.match(name)
             or _TASKY.search(name)
             or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
+            or (len(name.split()) > 1 and _ON_SCREEN.search(name) and not sites.known(name))
         ):
             return None
         return Intent("open", text=name)

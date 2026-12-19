@@ -33,6 +33,11 @@ from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
+# "Open YouTube" is an `open` line, not a click on whatever says YouTube.
+OPEN_LINES = """    open "Safari"      open "YouTube"      open "https://www.youtube.com/results?search_query=lofi"
+  To open an app, a folder or a website, always use open with its name or https address; never look for an icon or link to click.
+"""
+
 LIVE_PROMPT = f"""You are Mino, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
@@ -41,8 +46,9 @@ Tools:
 - act(lines): run Mino command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Mino locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+{OPEN_LINES if sys.platform == "darwin" else ""}  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Mino locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  Look at the screen first. Click only what you can see and what the user asked for; when it is not there, scroll, open it, or say so. Never click something else instead.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).

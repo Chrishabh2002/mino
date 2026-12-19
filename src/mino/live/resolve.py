@@ -102,6 +102,11 @@ INTERACTIVE = (
 )
 
 
+# Below this an element is not clearly the one asked for. One of two words
+# matching (0.5) is not enough: "YouTube history" is not the "History" menu.
+MATCH_THRESHOLD = 0.6
+
+
 def words(text: str) -> list[str]:
     out = []
     for w in re.findall(r"[a-z0-9]+", text.lower()):
@@ -123,25 +128,54 @@ class Found:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
 
 
-def candidate_text(c: dict) -> str:
-    return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
-
-
 def describe(c: dict) -> str:
     name = next((c[k] for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
     return f"{c.get('role', '')} '{name}'".strip()
 
 
+def word_match(want: str, have: str) -> float:
+    """How well one word of an element's name answers one word the user said.
+
+    Exact, or the same word with another ending. Never a short word inside a
+    longer one: "you" starts "youtube", and counting that made "YouTube" match
+    "For you", "Thank you" and every message with "you" in it, as well as a
+    real YouTube button did. The click then went to whichever was higher up."""
+    if want == have:
+        return 1.0
+    short, long = sorted((want, have), key=len)
+    if not long.startswith(short):
+        return 0.0
+    if len(short) >= 4 and len(short) >= 0.6 * len(long):
+        return 0.9  # "setting" / "settings", "download" / "downloaded"
+    if short == want and len(want) >= 3:
+        return 0.8  # said short: "doc" for "Documents"
+    return 0.0
+
+
+def _name_words(c: dict) -> list[str]:
+    return words(" ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id")))
+
+
 def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
-    cw = set(words(candidate_text(c)))
+    role = c.get("role", "")
+    names = _name_words(c)
+    value = words(str(c.get("value") or ""))
+    # What a field holds is text someone wrote, not the field's name: a draft
+    # that mentions YouTube is a weak match for "YouTube".
+    value_weight = 0.5 if role in TEXT_ROLES and names else 1.0
     if not target_words:
         s = 0.6 if roles else 0.0
+    elif "".join(target_words) in {*names, "".join(names)}:
+        s = 1.0  # "you tube" for "YouTube", and the other way round
     else:
         hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
+            max(
+                max((word_match(w, x) for x in names), default=0.0),
+                value_weight * max((word_match(w, x) for x in value), default=0.0),
+            )
+            for w in target_words
         )
         s = hit / len(target_words)
-    role = c.get("role", "")
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
     if role == "AXStaticText":
@@ -153,8 +187,21 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     return min(s, 1.0)
 
 
-def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
-    """Best AX candidate for a description, with ordinals ("second result")."""
+def _exactness(target_words: list[str], c: dict) -> float:
+    """1.0 when the element is called just what was said, less for each extra
+    word in its name: "YouTube" over "YouTube Premium offer"."""
+    names = _name_words(c) or words(str(c.get("value") or ""))
+    if not target_words or not names:
+        return 0.0
+    if "".join(target_words) in ("".join(names), *names[:1]) and len(names) <= len(target_words):
+        return 1.0
+    return min(1.0, len(target_words) / len(names))
+
+
+def match_ax(target: str, candidates: list[dict], threshold: float = MATCH_THRESHOLD) -> tuple[dict, float] | None:
+    """Best AX candidate for a description, with ordinals ("second result").
+    None when nothing on screen clearly is that: the caller asks the decision
+    model or the grounder, or says it was not found, and never clicks a guess."""
     toks = words(target)
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
@@ -171,8 +218,12 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
         return None
     if ordinal is None:
         # Equal matches: what sits in an open menu, popover, sheet or dialog
-        # wins (it is on top; the one behind may be covered), then the higher.
-        s, c = max(scored, key=lambda sc: (sc[0], bool(sc[1].get("layer")), -sc[1].get("y", 0)))
+        # wins (it is on top; the one behind may be covered), then the one
+        # named most like what was said, then the higher.
+        s, c = max(
+            scored,
+            key=lambda sc: (sc[0], bool(sc[1].get("layer")), _exactness(content, sc[1]), -sc[1].get("y", 0)),
+        )
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count

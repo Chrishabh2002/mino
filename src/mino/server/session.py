@@ -15,16 +15,16 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import draw, instant
+from .. import draw, instant, warm
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
-from ..audio.early import EarlyTranscriber, early_enabled
+from ..audio.early import EarlyTranscriber, early_enabled, max_early_runs
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import BACKGROUND_FRONT_HINT, BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
@@ -315,6 +315,8 @@ class Session:
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
+        self.overflow_fate = "Nothing was sent."  # audio_fate of the recording that ran too long
+        self.connecting = None  # connections opening while the user speaks (warm.py)
         self.display = 0
         self.live = None
         # Live start attempts so far: a late stop of an older Live reports its
@@ -322,6 +324,7 @@ class Session:
         self.live_starts = 0
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
+        self.screen_elements = False  # whole-screen sessions: the front app's element tables (create)
         # What the client's frames show: "screen" (the whole display, the
         # default) or "app" (Private mode: only target_app's windows, masked
         # and cropped). The pointer lane needs "app": it never sees the whole
@@ -487,6 +490,16 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        # The whole display is shared and the client can read the front app's
+        # element table for it: take the tables, so the model acts on named
+        # controls instead of guessing pixels.
+        self.screen_elements = (
+            self.target_app is None
+            and self.capture_mode == "screen"
+            and not self.local
+            and "ax.elements.screen" in self.capabilities
+        )
+        self.elements.fresh_only = self.screen_elements
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -502,6 +515,7 @@ class Session:
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
             **({"routines": True} if "routines" in self.capabilities else {}),
+            **({"screen_elements": True} if self.screen_elements else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -539,10 +553,14 @@ class Session:
                 return  # past the cap: dropped until input.audio.end, which says so
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
                 # Not an invalid event: the user just talked long. Nothing of
-                # this recording is transcribed or sent anywhere.
+                # this recording is used (a pause in it may have been
+                # transcribed already: feed_early).
+                self.overflow_fate = self.audio_fate(self.early)
                 self.drop_audio()
                 self.audio_overflow = True
                 return
+            if not self.audio:
+                self.open_connections()
             self.audio.extend(payload)
             self.feed_early(payload)
             return
@@ -609,12 +627,31 @@ class Session:
             self.early.cancel()
             self.early = None
 
+    def audio_fate(self, early) -> str:
+        """What became of a recording that was too long, for its error: a
+        hosted service may already have had the part before a pause."""
+        if early is not None and early.stats.started and not voice_stays_local(self.cfg):
+            return "Nothing was done with it."
+        return "Nothing was sent."
+
+    def open_connections(self):
+        """The first audio of a push to talk: a request is coming, so the
+        services it needs get their connections now (warm.py)."""
+        if self.connecting is not None and not self.connecting.done():
+            return
+        try:
+            self.connecting = asyncio.get_running_loop().create_task(warm.connections(self.cfg))
+        except RuntimeError:
+            pass  # no event loop (unit tests)
+
     def feed_early(self, payload):
         if self.early is None:
             try:
                 if not early_enabled(self.cfg):
                     return
-                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+                self.early = EarlyTranscriber(
+                    make_stt(self.cfg.stt, self.cfg), 24000, max_runs=max_early_runs(self.cfg)
+                )
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
@@ -700,7 +737,7 @@ class Session:
             await self.audio_error(
                 f"Too long ({math.ceil(exc.seconds)} s). Say it in parts.",
                 f"That was {math.ceil(exc.seconds)} s of speech; {exc.vendor_label} transcribes at most "
-                f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
+                f"{exc.limit_s:.0f} s at a time. {self.audio_fate(early)} Say it in shorter parts, or type it.",
             )
         except LocalSpeechError as exc:
             await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail, fallback=True)
@@ -771,7 +808,7 @@ class Session:
                     await self.audio_error(
                         f"Over {MAX_TALK_S} s. Say it in parts.",
                         f"That push to talk ran past {MAX_TALK_S} s, the most Mino transcribes at a "
-                        "time. Nothing was sent. Say it in shorter parts, or type it.",
+                        f"time. {self.overflow_fate} Say it in shorter parts, or type it.",
                     )
                     return
                 # Both are ordinary at the talk keys, not protocol errors: a
@@ -871,10 +908,12 @@ class Session:
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
-                # Only from a client bound to one target app: its tables hold
-                # that app's elements and nothing else (PROTOCOL.md).
-                if not self.target_app or self.local:
-                    raise ValueError("element tables need a client with a target app")
+                # From a client bound to one target app its tables hold that
+                # app's elements and nothing else. One that shares the whole
+                # screen lists the front app's visible elements, which the
+                # frames show anyway (protocol/README.md).
+                if self.element_store is None:
+                    raise ValueError("element tables need a client with a target app or the whole screen shared")
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
@@ -971,6 +1010,18 @@ class Session:
         """Frames show only the target app's windows (Private mode)."""
         return bool(self.target_app) and self.capture_mode == "app" and not self.local
 
+    @property
+    def element_store(self):
+        """The client's element tables, or None when this session takes none."""
+        return self.elements if (self.target_app or self.screen_elements) and not self.local else None
+
+    @property
+    def opens_in_front(self):
+        """`open` brings the app, folder or page to the front in Background
+        too: the client says so (capability `open.front`), and only while the
+        whole screen is shared. With one shared app it stays behind."""
+        return "open.front" in self.capabilities and not self.target_app and not self.local
+
     def pointer(self):
         """The pointer lane, only for a remote client capturing one target app
         (Private mode). Screen capture and local sessions never get one.
@@ -1005,7 +1056,7 @@ class Session:
             gate=WireGate(self, decision),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
-            elements=self.elements if self.target_app and not self.local else None,
+            elements=self.element_store,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
@@ -1031,7 +1082,7 @@ class Session:
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
-            b.hints.append(BACKGROUND_HINT)
+            b.hints.append(BACKGROUND_FRONT_HINT if self.opens_in_front else BACKGROUND_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1313,7 +1364,7 @@ class Session:
     INSTANT_ERRORS = {
         "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
         "open_invalid_url": "check the link or mail address",
-        "open_not_found": "no app or folder by that name",
+        "open_not_found": "no app or folder by that name, and no website I know by it",
         "off_target_app": "this session only acts in its target app",
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
@@ -1499,8 +1550,9 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
-                elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
+                resolver = Resolver(
+                    ax, grounder, self.ring.newest, chooser=decider, elements=self.element_store, ring=self.ring
+                )
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break
@@ -1709,6 +1761,9 @@ class Session:
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
                 with suppress(asyncio.CancelledError):
                     await self.warming
+            if self.connecting and not self.connecting.done():
+                self.connecting.cancel()
+                await asyncio.gather(self.connecting, return_exceptions=True)
             await self.stop(False)
 
     async def call(self, op, **args):

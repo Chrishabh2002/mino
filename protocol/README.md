@@ -52,9 +52,17 @@ on one side and not here fails the tests.
 - Full-screen capture is the default; Private mode binds to one app instance
   (pid plus start time) and fails closed (no window, no frame; a foreign frame
   or a reused pid stops capture for good).
-- Accessibility reads only the bound target. Secure text fields and everything
-  under them are never read or listed. Another app's name never goes to the
-  brain (`client.state.frontmost_app` is the target's name or null).
+- With one shared app, Accessibility reads only the bound target. With the whole
+  screen shared, a client that advertises `ax.elements.screen` waits for
+  `session.created.screen_elements == true`, then lists only what shows of the
+  app in front: no element another window covers. Secure text fields and
+  everything under them are never read or listed, in either case.
+- In Private mode another app's name never goes to the brain
+  (`client.state.frontmost_app` is the target's name or null).
+- What a Background `open` opens stays behind the window in front when the
+  session is limited to one app. A client that shares the whole screen brings it
+  to the front, advertises `open.front`, and answers `observed.front: "yes"`
+  once it is there.
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.

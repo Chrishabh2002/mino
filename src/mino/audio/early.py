@@ -26,7 +26,9 @@ cleaning, stop-word and safety handling as any other transcript.
 `stt_early` in the config: "auto" (default) only for speech-to-text that
 stays on this computer (an on-device model or the loopback Whisper server),
 where a discarded early run costs nothing but CPU; "on" for any vendor (a
-cloud service may then be called twice for one request); "off" never.
+cloud service may then be called more than once for one request, at most
+CLOUD_RUNS times early); "off" never. Mino.app asks for "on" with `serve
+--early-speech` (Settings > Voice), which a config file's own value overrides.
 """
 
 from __future__ import annotations
@@ -42,6 +44,10 @@ from .vad import rms_dbfs
 
 MODES = ("auto", "on", "off")
 WINDOW_MS = 30
+# Someone who stops to think after every few words must not turn one request
+# into a dozen paid calls: after this many early runs a hosted service only
+# gets the whole recording, at the end.
+CLOUD_RUNS = 3
 
 
 def check_mode(value) -> str:
@@ -63,6 +69,12 @@ def early_enabled(config) -> bool:
         return voice_stays_local(config)
     except Exception:
         return False
+
+
+def max_early_runs(config) -> int | None:
+    """How many early transcriptions one recording may start: any number on
+    this computer, CLOUD_RUNS with a hosted service."""
+    return None if voice_stays_local(config) else CLOUD_RUNS
 
 
 @dataclass
@@ -90,6 +102,7 @@ class EarlyTranscriber:
     after_margin_db: float = 6.0  # quiet is at most this far above the floor ...
     after_min_db: float = SILENCE_DBFS + 3.0  # ... or at most this loud
     noise_db: float = -60.0
+    max_runs: int | None = None
     stats: EarlyStats = field(default_factory=EarlyStats)
     _heard: bool = False
     _silent: int = 0  # samples of quiet since the last voiced window
@@ -139,6 +152,7 @@ class EarlyTranscriber:
             self._heard
             and self._silent * 1000 >= self.pause_ms * self.rate
             and not self._valid
+            and (self.max_runs is None or self.stats.started < self.max_runs)
             and (self._task is None or self._task.done())
         ):
             self._start(audio() if callable(audio) else bytes(audio))

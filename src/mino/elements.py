@@ -1,16 +1,19 @@
 """Accessibility element tables from the client (`ax.elements`, PROTOCOL.md).
 
-The client reads the target app's accessibility tree into a numbered table
+The client reads the target app's accessibility tree (or, while the whole
+screen is shared, the front app's) into a numbered table
 (id, role, name, value, enabled, rect in the frame's pixels) and pushes it
 when it changes. The planner gets it next to the screenshot and may act on an
 element by id (`press #12`, `type #7 "Jev"`, `focus #3`) instead of guessing
 pixels. The client re-reads the element before acting and refuses with
 `stale_target` when its role, name or frame changed since the table.
 
-Privacy: tables are accepted only from a client that limits capture and input
-to one target app; the client reads only that app's process. Elements whose
-centre is outside the frame are dropped here as well, so nothing the
-screenshot does not show reaches a model through the table.
+Privacy: a client that limits capture and input to one target app reads only
+that app's process. A client that shares the whole screen lists only the front
+app's elements that no other window covers, so it names what the frame already
+shows; password fields are never listed. Elements whose centre is outside the
+frame are dropped here as well, so nothing the screenshot does not show
+reaches a model through the table.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from .commands import element_name, element_role, quote
 MAX_ELEMENTS = 150  # what the prompt may carry; the client sends at most this many
 MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
 MAX_TEXT = 200
+FRESH_WAIT_S = 0.8  # whole screen: a big web page takes this long to read
 PROMPT_VALUE_CHARS = 60
 # help: the AX help text (tooltip); ancestor: the nearest named ancestor of an
 # element without a name of its own; dialog: the title and text of the dialog,
@@ -196,6 +200,10 @@ class ElementStore:
         self._changed = asyncio.Event()  # frame updates, including unchanged tables
         self._replaced = asyncio.Event()  # Live lookups wait for new contents only
         self.received = 0
+        # The whole screen is shared: the app in front can change between two
+        # tables, so one read before the frame may list another app's
+        # controls. It is then not used at all (no table beats a wrong one).
+        self.fresh_only = False
 
     def put(self, table: ElementTable) -> None:
         self.latest = table
@@ -234,9 +242,11 @@ class ElementStore:
             await self._replaced.wait()
         return self.latest
 
-    async def wait_for(self, seq: int, width: int, height: int, timeout: float = 0.3) -> ElementTable | None:
+    async def wait_for(self, seq: int, width: int, height: int, timeout: float | None = None) -> ElementTable | None:
         """The newest table for this frame size, waiting (bounded) for one
         read at or after frame `seq` when the newest is older."""
+        if timeout is None:
+            timeout = FRESH_WAIT_S if self.fresh_only else 0.3
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout
         while True:
@@ -252,4 +262,6 @@ class ElementStore:
                     await self._changed.wait()
             except TimeoutError:
                 break
+        if self.fresh_only and (self.latest is None or self.latest.frame_seq < seq):
+            return None
         return self.for_frame(width, height)

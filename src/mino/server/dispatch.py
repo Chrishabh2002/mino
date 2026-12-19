@@ -3,6 +3,7 @@
 import base64
 import math
 import os
+import re
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -356,6 +357,7 @@ class WireSink(Executor):
         observed = reply.get("observed")
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
+            result.opened_front = observed.get("front") == "yes"
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
@@ -373,8 +375,12 @@ OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
-    "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
-    "in an app that is already open.",
+    "open_not_found": "no app or folder has that name on this computer. If it is a website, open its address: "
+    'open "https://...". If it is something on screen, act on it only when you can see it. Otherwise use the exact '
+    "app name, or tell the user with say that it is not here. Do not click around looking for it.",
+    "covered_element": "another window covers that element now. Look at the new screenshot, and bring its app to "
+    'the front with open "App name" if you still need it.',
+    "dock_item": 'that point is on the Dock, where only a plain click works. Open the app with open "App name" instead.',
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -383,6 +389,8 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
 }
+# Direct lines whose target the element table names: pointer lines and #N.
+LANDS_ON_ELEMENT = re.compile(r"^\s*(?:click|double|drag|hold|release|point)\b|#\d", re.I)
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
@@ -659,7 +667,12 @@ class SessionBrain(Brain):
             raise ValueError("need a frame and at least one command")
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
-        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        # With the whole screen shared only lines that land on an element wait:
+        # a spoken "scroll down" or "open Safari" needs no table.
+        reads = self.elements is not None and (
+            not self.elements.fresh_only or any(LANDS_ON_ELEMENT.search(line) for line in lines)
+        )
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if reads else None
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
@@ -669,7 +682,7 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
-                    if self.elements:
+                    if reads:
                         # The gate names what a pixel click lands on from this
                         # table (`_plan`, then the name and dialog floors). A
                         # direct command has no task words for the offline

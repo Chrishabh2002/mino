@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, AsyncIterator
 
 import httpx
@@ -31,12 +32,28 @@ def timeout_for(url: str) -> httpx.Timeout:
 
 
 USER_AGENT = "mino/0.1"
+# How long an idle connection stays open for the next model turn. httpx drops
+# one after 5 s, so any step that took longer (a page loading, a slow app)
+# paid for DNS, TCP and TLS again. A server that closes sooner is fine: httpx
+# notices and reconnects. Not much longer either: a connection the network
+# dropped without a word (another Wi-Fi) looks open until a request times
+# out on it. Between two requests warm() opens a new one instead.
+KEEPALIVE_S = 30.0
+# warm() leaves a service alone this long after it last touched it.
+WARM_EVERY_S = 10.0
+WARM_TIMEOUT = httpx.Timeout(5.0)
+# The wall clock runs while the computer sleeps and the monotonic clock does
+# not (macOS, Linux), so their difference grows by the time slept.
+SLEPT_S = 5.0
+DRAIN_S = 0.2  # read_to_end
 
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
 # the loop that first used it (its pool holds loop-owned sockets and locks),
 # so a client from a finished loop must never be handed to the next one: the
 # CLI runs several asyncio.run() blocks in one process.
 _clients: dict[str, tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
+_clock_gap: dict[str, float] = {}  # base URL -> wall clock minus monotonic clock when last used
+_warmed: dict[str, tuple[httpx.AsyncClient, float]] = {}  # base URL -> (the client warmed, when)
 
 
 def _origin(url: str) -> str:
@@ -46,14 +63,20 @@ def _origin(url: str) -> str:
 
 
 def client(base_url: str = "") -> httpx.AsyncClient:
-    """One pooled client per base URL and event loop so TLS sessions are reused."""
+    """One pooled client per base URL and event loop so TLS sessions are reused.
+    After the computer slept it starts over: the old connections are dead, but
+    nothing told this side, and a request on one would wait for its timeout."""
     loop = asyncio.get_running_loop()
     entry = _clients.get(base_url)
-    if entry is None or entry[0] is not loop or entry[1].is_closed:
+    gap = time.time() - time.monotonic()
+    slept = abs(gap - _clock_gap.get(base_url, gap)) > SLEPT_S
+    _clock_gap[base_url] = gap
+    if entry is None or entry[0] is not loop or entry[1].is_closed or slept:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
         c = httpx.AsyncClient(
             timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=KEEPALIVE_S),
             trust_env=not _is_loopback(httpx.URL(base_url).host),
         )
         _clients[base_url] = (loop, c)
@@ -62,11 +85,37 @@ def client(base_url: str = "") -> httpx.AsyncClient:
     return c
 
 
+async def warm(base_url: str) -> bool:
+    """Open the connection the next call to `base_url` will use, so the wait
+    for DNS, TCP and TLS happens while the user is still speaking. Sends one
+    HEAD for the server's front page: no key, no path, nothing the user said
+    or sees. Whatever it answers is ignored, and so is any failure (the real
+    call reports it). False when there was nothing to do: a server on this
+    computer, or a connection opened moments ago."""
+    try:
+        url = httpx.URL(base_url)
+        if url.scheme not in {"http", "https"} or not url.host or _is_loopback(url.host):
+            return False
+        c = client(base_url)
+        last = _warmed.get(base_url)
+        now = time.monotonic()
+        if last and last[0] is c and now - last[1] < WARM_EVERY_S:
+            return False
+        _warmed[base_url] = (c, now)
+        await c.head(_origin(base_url) + "/", timeout=WARM_TIMEOUT, follow_redirects=False)
+        return True
+    except Exception:
+        _warmed.pop(base_url, None)
+        return False
+
+
 async def aclose_all() -> None:
     """Close this loop's pooled clients. Clients from another loop cannot be
     closed safely from here; they are dropped and reclaimed by the GC."""
     loop = asyncio.get_running_loop()
     for key in [k for k, (owner, _) in _clients.items() if owner is loop]:
+        _warmed.pop(key, None)
+        _clock_gap.pop(key, None)
         await _clients.pop(key)[1].aclose()
 
 
@@ -94,10 +143,24 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
     return redact_provider_text(text)[:limit]
 
 
+async def read_to_end(lines: AsyncIterator[Any], limit_s: float = DRAIN_S) -> None:
+    """Read what follows the last event a stream was read for. A connection
+    goes back to the pool only once its reply was read to the end, and the end
+    is usually already here. Not worth a long wait: past `limit_s` the
+    connection is closed instead, and the next turn opens another."""
+    try:
+        async with asyncio.timeout(limit_s):
+            async for _ in lines:
+                pass
+    except (TimeoutError, httpx.HTTPError):
+        pass
+
+
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
-    async for line in resp.aiter_lines():
+    lines = resp.aiter_lines()
+    async for line in lines:
         if not line:
             yield None
         elif line.startswith("data:"):
@@ -106,7 +169,9 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
                 continue
             saw_data = True
             if data == "[DONE]":
-                break
+                yield None
+                await read_to_end(lines)
+                return
             yield data
     if not saw_data:
         kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
@@ -133,9 +198,12 @@ async def sse_json(
     timing: StreamTiming | None = None,
     base_url: str = "",
     model_spec: str = "",
+    last_event: str = "",
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
-    `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
+    `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404.
+    `last_event`: the `type` that ends a reply when it is not "[DONE]"; nothing
+    after it is yielded."""
     c = client(base_url or _origin(url))
     async with c.stream("POST", url, headers=headers, json=payload) as resp:
         if timing:
@@ -151,7 +219,8 @@ async def sse_json(
                 retry_after=parse_retry_after(resp.headers.get("retry-after")),
             )
         pending: list[str] = []
-        async for data in _sse_data(resp):
+        stream = _sse_data(resp)
+        async for data in stream:
             if data is None:
                 if not pending:
                     continue
@@ -172,6 +241,9 @@ async def sse_json(
                 continue
             if isinstance(event, dict):
                 yield event
+                if last_event and event.get("type") == last_event:
+                    await read_to_end(stream)
+                    return
 
 
 async def post_json(

@@ -8,9 +8,33 @@ from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
+# Thinking tokens count toward max_tokens, so a model that always thinks gets
+# this much room on top of the turn's own budget; unused room costs nothing.
+THINKING_HEADROOM = 2048
 
 
-def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+def default_thinking(model: str) -> dict:
+    """The request fields for the least thinking `model` allows (Claude API
+    docs, 2026-12-19). The current models think before every answer unless
+    told otherwise, which a loop of short screen steps waits for each time.
+
+    Haiku 5.5 and Sonnet 5 turn it off with `disabled`; Sonnet 5.5 rejects
+    that and takes `between_tools` (Mino sends it no tools, so it never
+    thinks); Opus 5 and 5.5, Fable and Mythos always think here, so they get
+    the lowest effort. Earlier models don't think unless asked, and an unknown
+    name keeps its own default."""
+    if model.startswith("claude-sonnet-5-5"):
+        return {"thinking": {"type": "between_tools"}}
+    if model.startswith(("claude-haiku-5", "claude-sonnet-5")):
+        return {"thinking": {"type": "disabled"}}
+    if model.startswith(("claude-opus-5", "claude-fable-5", "claude-mythos-5")):
+        return {"output_config": {"effort": "low"}}
+    return {}
+
+
+def build_payload(
+    model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None = None
+) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     convo: list[dict] = []
     for m in messages:
@@ -28,7 +52,23 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
     if system:
         payload["system"] = system
+    if thinking:
+        payload.update(thinking)
+        if "output_config" in thinking:
+            payload["max_tokens"] = max_tokens + THINKING_HEADROOM
     return payload
+
+
+def _drop_thinking(payload: dict, exc: ProviderError, max_tokens: int) -> bool:
+    """After an HTTP 400 that names these fields, send the turn once more
+    without them: a gateway or a model renamed since may not know them."""
+    text = str(exc).lower()
+    if exc.status != 400 or not any(word in text for word in ("thinking", "output_config", "effort")):
+        return False
+    had = [payload.pop(key, None) for key in ("thinking", "output_config")]
+    # The model may now think at its own default: leave room for it.
+    payload["max_tokens"] = max_tokens + THINKING_HEADROOM
+    return any(had)
 
 
 class AnthropicProvider:
@@ -40,6 +80,7 @@ class AnthropicProvider:
         self.name = f"anthropic:{model}"
         self._key = api_key
         self.base_url = base_url
+        self.thinking = default_thinking(model)
         self.timing = StreamTiming()
 
     async def stream(
@@ -54,7 +95,22 @@ class AnthropicProvider:
             raise ProviderError("no Anthropic API key (set ANTHROPIC_API_KEY)")
         self.timing = StreamTiming()
         headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
-        payload = build_payload(self.model, messages, images, max_tokens)
+        payload = build_payload(self.model, messages, images, max_tokens, self.thinking)
+        try:
+            # Nothing was yielded before an HTTP error, so this turn can start over.
+            async for text in self._events(headers, payload):
+                yield text
+            return
+        except ProviderError as exc:
+            if not _drop_thinking(payload, exc, max_tokens):
+                raise
+        self.timing = StreamTiming()
+        async for text in self._events(headers, payload):
+            yield text
+        self.thinking = {}
+
+    async def _events(self, headers: dict[str, str], payload: dict) -> AsyncIterator[str]:
+        done = False
         async for ev in sse_json(
             f"{self.base_url}/messages",
             headers=headers,
@@ -62,6 +118,7 @@ class AnthropicProvider:
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
+            last_event="message_stop",
         ):
             kind = ev.get("type")
             if kind == "content_block_delta":
@@ -81,14 +138,22 @@ class AnthropicProvider:
                 self.timing.input_tokens = usage.get("input_tokens")
             elif kind == "message_delta":
                 self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
-                if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
+                stop = (ev.get("delta") or {}).get("stop_reason")
+                if stop == "max_tokens":
                     self.timing.truncated = True
+                elif stop == "refusal":
+                    # HTTP 200 with little or no text: said plainly, or the
+                    # task would look like it silently did nothing.
+                    raise ProviderError("Claude declined this request (its own safety check). Try other words.")
             elif kind == "error":
                 raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
             elif kind == "message_stop":
+                # The last event (sse_json stops here): no return, so the reply
+                # is read to its end and the connection serves the next turn.
                 self.timing.mark_done()
-                return
-        raise ProviderError("Anthropic stream ended before message_stop")
+                done = True
+        if not done:
+            raise ProviderError("Anthropic stream ended before message_stop")
 
 
 def create(model: str, config) -> AnthropicProvider:

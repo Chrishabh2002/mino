@@ -6,11 +6,11 @@ cask "mino" do
   version "0.0.0"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  url "https://github.com/walidboulanouar/freefall/releases/download/v#{version}/Mino-macOS.dmg",
-      verified: "github.com/walidboulanouar/freefall/"
+  url "https://github.com/Chrishabh2002/mino/releases/download/v#{version}/Mino-macOS.dmg",
+      verified: "github.com/Chrishabh2002/mino/"
   name "Mino"
   desc "Open-source voice and screen agent that clicks and types in your apps"
-  homepage "https://freefall.run/"
+  homepage "https://github.com/Chrishabh2002/mino"
 
   livecheck do
     url :url

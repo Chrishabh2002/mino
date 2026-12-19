@@ -341,6 +341,10 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
+    /// The brain takes the front app's element tables while the whole screen
+    /// is shared (capability `ax.elements.screen`). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_elements: Option<bool>,
     /// The brain's answer to the owner proof: HMAC-SHA256(token,
     /// "mino owner brain\n" + nonce). Absent when no proof was asked or
     /// the brain holds no token.

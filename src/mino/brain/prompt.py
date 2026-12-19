@@ -65,8 +65,10 @@ task add "..." | task activate ID | task done ID
 done "summary"            (the whole task is complete)
 {draw}
 How to work:
-- Start with the single most useful command immediately; speed matters.
+- Look before you act: check which app or page is in front, and find the exact thing the task names. Then start with the single most useful command, with no preamble.
+- Click only a control you can see and that the task needs. If it is not visible, open the right app or page, scroll, or inspect the region; if it still is not there, tell the user with say. Never click something else to see what happens, and never open an app, page or file the task did not ask for.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
+- If the last command opened or changed the wrong thing, undo that first (close it or go back), then do the right one.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
@@ -129,7 +131,9 @@ SYSTEM_PROMPT = _platform_prompt()
 # every mode. The terminal runner has no such command and keeps Spotlight.
 _MAC_SPOTLIGHT_LINE = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps."""
 _MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
-- Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document."""
+- Prefer keyboard shortcuts inside an app: cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+n a new window or document.
+- YouTube, Gmail, WhatsApp Web and other websites are not apps: open the address, open "https://www.youtube.com". Never look for an icon, bookmark or link to get there.
+- To search a site, open its results page: open "https://www.youtube.com/results?search_query=lofi%20music" or open "https://www.google.com/search?q=weather%20delhi"."""
 OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
@@ -144,6 +148,17 @@ BACKGROUND_HINT = (
     'Mission Control) do nothing: open an app with open "Name", and click inside a window before typing or '
     "pressing keys there. An app you open stays behind the window in front in this mode (it never comes to "
     "the front), and keys go to it all the same: never open it again to bring it forward."
+)
+
+# The same mode while the whole screen is shared: what is opened comes to the
+# front, so the model sees it and its clicks land in it.
+BACKGROUND_FRONT_HINT = (
+    "Mode: background. You act inside app windows; the user's pointer does not move. "
+    "Keys go to the app you last opened or clicked in, so system-wide shortcuts (Spotlight, the app switcher, "
+    'Mission Control) do nothing: open an app with open "Name" and a website with open "https://...". '
+    "What you open comes to the front: end the turn there and look at the next screenshot before you click in it. "
+    "If the screenshot still shows another app, the page is loading: wait 1000, do not click in the old window. "
+    "Click inside a window before typing or pressing keys there."
 )
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
@@ -162,6 +177,7 @@ type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
 - Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
 - Elements marked (in open menu), (in open popover), (in open sheet) or (in open dialog) are on top and listed first. When one matches, use it: a control with the same name behind it may be covered.
+- Read the names: press the element whose name is what the task asks for. When none is, do not press the nearest one.
 - Use coordinates only for things the list does not have. If an element command fails with stale_target, the app changed: use the next turn's list.
 """
 

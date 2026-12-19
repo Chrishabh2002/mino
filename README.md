@@ -7,7 +7,6 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
   <img src="https://img.shields.io/badge/Windows-preview-0078D4" alt="Windows preview">
@@ -24,59 +23,26 @@ Mino is a voice and screen agent for Mac, Windows and Linux (Windows and Linux i
 
 ## Install
 
-Version 0.3.0 (17 Dec 2026) ships for Mac, Windows and Linux. Mac: macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases/latest).
+Mino runs on macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview. There is no packaged download yet, so build it from source.
 
-<p>
-  <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Mino-macOS.dmg"><img src="https://img.shields.io/badge/Download-Mino%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Mino for macOS (DMG)"></a>
-</p>
-
-<p align="center">
-  <sub>Special thanks to</sub><br>
-  <a href="https://looot.ai/?utm_source=freefall&utm_medium=readme&utm_campaign=sponsor&utm_content=readme-top">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/looot-banner-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset="assets/sponsors/looot-banner-light.png">
-      <img src="assets/sponsors/looot-banner-light.png" width="640" alt="looot: Give your agent a wallet. 4,500+ APIs to spend it on. Start with $2 free.">
-    </picture>
-  </a><br>
-  <a href="https://github.com/loootai/looot">Star looot on GitHub</a>
-</p>
-
-One line in Terminal (checks the SHA-256 before it installs anything, no sudo):
+You need the Command Line Tools (`xcode-select --install`, no Xcode) and Python 3.11+ or [uv](https://docs.astral.sh/uv/):
 
 ```bash
-curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh
-```
-
-Homebrew is not published yet. Use the one-line installer or the DMG above.
-
-From source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
-
-```bash
-git clone https://github.com/walidboulanouar/freefall mino && cd mino
+git clone https://github.com/Chrishabh2002/mino && cd mino
 make app                      # Python brain in .venv + Mino.app, one command
 open app/build/Mino.app
 ```
-
-**First open of the DMG.** Mino is not signed with an Apple Developer ID yet, so macOS blocks the first open:
-
-1. Drag Mino to Applications and open it once. macOS says it cannot check it.
-2. Open System Settings > Privacy & Security and click **Open Anyway** (on macOS 14 you can instead right-click the app and choose **Open**).
-
-Once is enough. The one-line installer skips this step: it checks the download against the release's `SHA256SUMS` first and only then clears the quarantine flag on Mino.app.
 
 The app starts its own brain. Before you pick anything, **See it work first** on the first page runs "scroll down" as a dry run: no model, no key, no permission; nothing is captured and nothing leaves your Mac. Onboarding then asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), tells you plainly what it will send and to whom (see [What leaves your computer](#what-leaves-your-computer)), then runs a **dry run**: Mino plans steps on your real screen and shows where it would act, and clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network.
 
 ### Install with an AI agent
 
-You can ask an AI coding agent to install Mino. The agent can download and build it; only you can grant macOS permissions, and they must go to **Mino**, not to the agent's terminal or editor. A permission granted to Terminal, iTerm, Ghostty, Cursor or VS Code does nothing for Mino.app.
+You can ask an AI coding agent to install Mino. The agent can build it; only you can grant macOS permissions, and they must go to **Mino**, not to the agent's terminal or editor. A permission granted to Terminal, iTerm, Ghostty, Cursor or VS Code does nothing for Mino.app.
 
 Steps for the agent:
 
 ```bash
-curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh      # checks the SHA-256, installs Mino.app, opens it
-# or, from source:
-git clone https://github.com/walidboulanouar/freefall mino && cd mino && make app && open app/build/Mino.app
+git clone https://github.com/Chrishabh2002/mino && cd mino && make app && open app/build/Mino.app
 ```
 
 Steps for you, in the Mino window that opens:
@@ -95,7 +61,7 @@ make doctor                                                  # source checkout o
 
 The app writes `readiness.json` when it opens and on every request (permissions, whether the model key is saved, the talk shortcut; never a key or your text). In `make doctor`, the section **Mino.app's own permissions** is the one that counts; the permissions at the top belong to the terminal and matter only for `mino run` there. If a request does nothing, the answer card names the missing permission and where to turn it on.
 
-**Linux x86_64 preview.** The one-line installer puts the AppImage in `~/.local/bin/mino`. Running it without arguments checks the connection and exits. For a downloaded AppImage, run `chmod +x Mino-linux-x86_64.AppImage` and replace `mino` below with `./Mino-linux-x86_64.AppImage`.
+**Linux x86_64 preview.** These steps are for the Linux AppImage. Run `chmod +x Mino-linux-x86_64.AppImage`, then replace `mino` below with `./Mino-linux-x86_64.AppImage`. Running it without arguments checks the connection and exits.
 
 To try the offline demo with a simulated screen, use two terminals. Start with no other Mino brain running.
 
@@ -150,15 +116,16 @@ flowchart LR
 - **Native macOS app.** A menu-bar app with push to talk (hold the talk shortcut, ⌃Space by default), an on-screen companion that shows where it is about to act, and four input modes: Dry-run, Background (works inside another app while your pointer stays put), Drive, and Guide (explains, points and draws, never acts). See [The macOS app](#the-macos-app).
 - **Spoken replies, off by default.** Answers are written on screen. Turn on Speak replies (Settings > Voice) and every reply is spoken as it arrives, on your Mac with no key and no network. An OpenAI voice is optional. The talk shortcut (⌃Space by default) or Esc stops it at once.
 - **Any model.** One `vendor:model` string picks the planner: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM or any OpenAI-compatible server. Or your ChatGPT plan, with no API key, through the Codex CLI you already signed in with. No vendor SDKs; every adapter is a thin HTTP client.
+- **Pick a model by clicking (Mac).** Claude, OpenAI, Gemini, OpenRouter, DeepSeek, your ChatGPT plan or a model on this Mac, each with its key field, its models and whether Mino has measured them. See [Choose a model](#choose-a-model).
 - **The best model by default.** On first launch Mino picks the best working model from the public benchmark ([BENCHMARKS.md](BENCHMARKS.md)), one that passed every safety check, and keeps that pick. A model you choose always wins.
 - **Sign in with ChatGPT (Mac).** One click runs the Codex sign-in and switches to your ChatGPT plan, with the usual disclosure first.
 - **Full-duplex Live voice (opt-in).** Google's gemini-live-duplex-1 listens while it talks: talk over it and its voice and running actions stop; say "stop" and the work stops. See [Live mode](#live-mode-preview).
 - **Consent before the first frame on Windows and Linux.** The client names every hosted service that gets your screen and sends nothing until you agree.
 - **Continuous screen.** ScreenCaptureKit capture that only sends changed frames, downscaled and timestamped. Retina and multi-display aware. Hide any app from capture with `--exclude-app <bundle id>`.
-- **Voice in.** Live microphone or a WAV file. Partial transcripts are checked while you speak, and the agent starts as soon as the request is complete.
+- **Voice in.** Live microphone or a WAV file. Partial transcripts are checked while you speak, and the agent starts as soon as the request is complete. With push to talk, Mino starts on your words while you still hold the keys (Settings > Voice > Start before I let go of the keys).
 - **Voice that stays on your Mac.** `--stt whisper-local` (Settings > Voice > "Voice stays on this Mac") turns speech into text on a local Whisper server on 127.0.0.1; other hosts, redirects and proxies are refused. See [Voice that stays on your Mac](#voice-that-stays-on-your-mac).
 - **Speak your language.** `--stt-language es` (or fr, de, pt-BR, ar, hi, zh, ja, ko, ru ...) goes to speech-to-text and tells the planner how to read you; commands stay English.
-- **Instant commands, no model.** "Scroll down", "next tab", "zoom in", "press cmd+t", "click", "type hello", "open Safari", and "again" or "a little more" after a scroll run in about a millisecond with no model call and no key, through the same safety gate and mode as everything else. Anything else goes to the model. See [Command grammar](#command-grammar).
+- **Instant commands, no model.** "Scroll down", "next tab", "zoom in", "press cmd+t", "click", "type hello", "open Safari", and "again" or "a little more" after a scroll run in about a millisecond with no model call and no key, through the same safety gate and mode as everything else. Hindi and Hinglish work too: "neeche scroll karo", "wapas jao", "agla tab". Anything else goes to the model. See [Command grammar](#command-grammar).
 - **Commands run as they stream.** The planner writes one command per line (`click`, `type`, `press`, `drag`, `scroll`, ...) and each line runs the moment it is complete.
 - **Fast decision model.** Bounded questions (is this speech for me, is the step done, is this action risky, is the plan stale) go to a typed decision backend: OpenAI Decisions, structured output from any provider, TypeSafe, or an offline heuristic.
 - **Realtime and computer-use models.** OpenAI Realtime, Gemini Live and Gemini Computer Use are supported providers.
@@ -253,7 +220,7 @@ Live mode is a preview. Results with real models are still being measured, and t
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/mino-app-popover-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/mino-app-popover-light.png">
-    <img src="assets/mino-app-popover-light.png" alt="The Mino menu-bar popover: a field to ask Mino to do something with a Control-Space hint, the Live switch, the Dry-run, Background, Drive and Guide modes, and a running task, Search for Jev, with its finished steps, a Press Search step waiting 3 seconds, and a Stop button." width="360">
+    <img src="assets/mino-app-popover-light.png" alt="The Mino menu-bar popover: a field to ask Mino to do something with a Control-Space hint, the Live switch, the Model row with its Change menu, the Dry-run, Background, Drive and Guide modes, and a running task, Search for Jev, with its finished steps, a Press Search step waiting 3 seconds, and a Stop button." width="360">
   </picture>
   <img src="assets/mino-app-onboarding-light.png" alt="The last page of Mino onboarding, Try it safely: a practice Directory app with the smiling Mino companion beside it, a Show me button, the Background and Guide modes, and a reminder that pressing Esc twice stops everything." width="440">
 </p>
@@ -276,6 +243,24 @@ mino serve --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt
 ```
 
 **Talk: hold ⌃Space** (Control and Space) from any app, and let go when you are done. The default is ⌃⇧Space (Control+Shift+Space) on a Mac with more than one keyboard layout, because macOS switches the input source on ⌃Space there. Or type in the popover. The shortcut is shown on the last onboarding screen, under the popover's ask field and in Settings > Shortcuts. Before you have a model key, try an instant command such as "scroll down" from the onboarding dry run.
+
+### Choose a model
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mino-app-models-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/mino-app-models-light.png">
+    <img src="assets/mino-app-models-light.png" alt="Mino Settings, Models: tiles for Claude, OpenAI, Gemini, OpenRouter, DeepSeek, ChatGPT plan, On this Mac and Demo, each saying whether it is ready, and below them the OpenRouter key and its models, with Claude Haiku 5.5 marked Best tested." width="560">
+  </picture>
+</p>
+
+Open Settings > Models, or pick from the Model row in the popover. Setup asks the same question on its Agent page.
+
+1. Click a service: Claude, OpenAI, Gemini, OpenRouter, DeepSeek, ChatGPT plan, On this Mac (Ollama) or Demo. Each one says whether it is ready or needs a key.
+2. Paste its key. Mino saves it in your login Keychain, checks it with that service, and links to the page where you get one. A service without a key only opens; Mino keeps using the model you had until the key is saved.
+3. Pick a model. "Best tested" and "Failed safety checks" come from [BENCHMARKS.md](BENCHMARKS.md), and a model Mino has not measured says so. "Browse all models…" searches OpenRouter's public list, showing only models that take screenshots and call tools. "Type another model id…" takes any other name.
+
+Mino remembers the last model you used with each service, so switching back is one click. A model that failed a safety check is never picked for you, but you can still choose it.
 
 If short push-to-talk clips are transcribed in the wrong language, add an ISO 639-1 language code (such as `fr` for French or `zh` for Chinese) at the top level of the brain's `~/.config/mino/config.toml`:
 
@@ -307,7 +292,7 @@ If screen capture cannot start, the overlay says why. Check Screen Recording for
 | Mode | What it does | Your pointer | When you touch the mouse or keyboard |
 |---|---|---|---|
 | Dry-run | Plans the input and shows the companion at the target. Posts nothing. | untouched | the current command stops |
-| Background (app default) | Acts in the app it is working on through Accessibility (press, focus, insert text), else sends input to that app only. Another app can stay in front. | never moves | nothing: keep working in other apps |
+| Background (app default) | Acts in the app it is working on through Accessibility (press, focus, insert text), else sends input to that app only. While it shares your whole screen, an app or page it opens comes to the front, so it sees what it clicks. Share one app to keep your own window in front. | never moves | nothing: keep working in other apps |
 | Drive | Uses the real mouse and keyboard, like a person. Needs "Allow Drive mode" in Settings. | moves | you take over: the command stops and held keys and buttons are released |
 | Guide | Answers "how do I...?" out loud, then flies the companion to the right spot with a label and can circle, highlight or draw an arrow. Never clicks or types: the app refuses every acting command in this mode. | never moves | nothing: you are meant to follow along |
 
@@ -334,6 +319,8 @@ It also has moods, so you can tell from the corner of your eye whether it is awa
 - **You talk, it smiles.** When the microphone opens (push to talk or Live) it wakes at once, smiles and nods along with your voice. It never looks asleep while the microphone is open.
 - **You go quiet, it naps.** After about 15 seconds with nothing to do it closes its eyes and blows a bubble. The bubble pops, it wakes with a start and has a look around.
 - **In between, it listens to music.** If it is still quiet it puts its headphones on for a song, then naps again. This is only a drawing: no sound plays.
+
+Too small or too big? Pick Small, Normal or Large under Settings > General > Buddy size.
 
 With Reduce Motion on, the moods are still pictures. The companion and its moods are part of the Mac app; the Windows and Linux clients do not have them yet.
 
@@ -414,7 +401,9 @@ With `run --voice`, Mino keeps listening if speech-to-text fails or the decision
 
 With `run --voice-file`, the decision model checks whether you were addressing Mino. If the model gives no answer, Mino skips that utterance and keeps listening. When the file ends without an accepted request, the command exits with code 3 if transcription or a decision failed, or code 1 for silence or background speech alone.
 
-Speech-to-text (`--stt`) for push to talk: `openai:gpt-4o-mini-transcribe` by default, `deepseek:asr`, `gemini:<model>`, or on this computer, with no key (table below). `mino serve` and the app use `deepseek:asr` by themselves when DeepSeek is the model and no OpenAI key is set.
+Speech-to-text (`--stt`) for push to talk: `openai:gpt-4o-mini-transcribe` by default, `deepseek:asr`, `gemini:<model>`, or on this computer, with no key (table below). `mino serve` and the app use `deepseek:asr` by themselves when DeepSeek is the model and no OpenAI key is set. They use `gemini:gemini-3.5-flash-lite` when Gemini is the model, no OpenAI key is set and no speech model is downloaded.
+
+Push to talk can start before you let go of the keys: when you pause, Mino turns what you said so far into text, and uses that if you say nothing more. The app turns this on (`mino serve --early-speech`). Elsewhere it runs only for speech models on this computer. Cloud speech gets at most 3 of these early requests per recording. `stt_early = "off"`, `"auto"` or `"on"` in the config file, or `MINO_STT_EARLY`, overrides the app.
 
 | Model | Download | Notes |
 |---|---|---|
@@ -436,6 +425,9 @@ Pointer lane (optional): with `MINO_POINTER=dexter` and `MINO_DEXTER_URL=ws://ho
 - **Continuous screen, not screenshot turns.** Frames stream in as the screen changes, so the planner always sees a recent picture without waiting for a capture step.
 - **Commands dispatched line by line.** The first click runs while the model is still writing the second line.
 - **Quick judgments on a decision model.** Yes/no and pick-one questions go to a model built for them instead of the planner. On one screenshot, five typed judgments took 736 ms on the OpenAI Decisions API versus 2,619 ms to first text on the Responses API (single run, not a benchmark).
+- **Starts while you are still holding the keys.** When you pause, your words are already being turned into text, so less is left to do when you let go.
+- **Keeps the connection open.** Mino connects to the model as soon as you start talking and uses that connection again: four model turns open one connection instead of four with OpenAI, Anthropic and OpenRouter (measured against a local server). Each new connection took about 60 to 210 ms on one Mac, depending on the service.
+- **Little thinking for simple steps.** Claude and Gemini models run with thinking off or at the lowest level they allow, because most steps are one click or one line of text.
 - **Risk checks overlap with streaming.** Each command is assessed as soon as its line arrives, so safety does not wait for the whole reply.
 
 ### Latency
@@ -494,14 +486,21 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 | press cmd+t, press return | `press ...` |
 | click, double click, right click | at the pointer when you release the talk shortcut (⌃Space by default) |
 | type hello, type "see you at 5, ok" | `type "..."` (quote text that reads like a task) |
-| open Safari, open the Downloads folder | `open "..."`: Background opens without taking focus, Drive brings it forward, Dry-run only checks the name |
+| open Safari, open the Downloads folder, calculator kholo | `open "..."` and brings it to the front. Dry-run only checks the name. With one shared app, Background leaves your window in front. |
+| open YouTube, youtube kholo, go to gmail | `open "YouTube"`. If no app or folder has that name, the website's home page opens in the default browser. Mino knows the addresses of common websites; any other name goes to the model or is reported as not found. |
 | open example.com, open github.com/trending | The Mac app adds `https://` to a bare domain with a real top-level domain and opens it in the default browser. One spoken full stop is dropped ("Open Amazon.com."); an app name such as "Open Notes." still opens the app. Private mode requires the shared browser. |
 | open mailto:hello@example.com?subject=Hello%20there | Start a draft in the default mail app. Only `subject` and `body` are supported. Private mode refuses mail drafts. |
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
+| neeche scroll karo, thoda upar, ek page neeche | the matching `scroll` |
+| wapas jao, aage jao, refresh karo, naya tab kholo, agla tab, pichla tab | back, forward, reload, new tab, next tab, previous tab |
+| zoom in karo, undo karo, enter dabao, click karo | the matching key press or click |
+| phir se, thoda aur | again, a little more |
+
+The Hindi and Hinglish phrases work in Latin or Devanagari letters. "ruko", "bas" and "cancel karo" stop Mino, like "stop".
 
 On macOS, `open` can use an app's localized display name even when the Mac uses a different language. After trying filenames and running apps, Mino checks names and bundle identifiers in the usual Applications folders. A translated name never wins over another app's filename, bundle identifier or Info.plist name. If several installed apps match at the same level, nothing opens: use the exact filename or the bundle identifier. In Private mode, `open` still opens only the shared app, whichever of its names you use.
 
-Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, each turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
+Coordinates are screenshot pixels; the executor maps them to screen points. Each turn also lists accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels: the shared app's elements, or, on a Mac that shares its whole screen, the ones you can see in the app in front. The app checks the element again right before acting and refuses if it changed.
 
 For models that use a 0–1000 grid, Guide scales each point of a pen or marker stroke to the screenshot. It clips the bounds of boxes, highlights, ellipses and eraser marks to the frame. If both ends of a line or arrow land on one pixel, Guide rejects it.
 
@@ -522,7 +521,10 @@ The Windows and Linux previews do the same in the terminal. A run with `--text` 
 | Your model (OpenRouter, OpenAI, Anthropic, Google, DeepSeek) | Newest frame, task, accessibility text, your notes for the app in use | Once per planning turn |
 | Live model (Google by default, or OpenAI) | Voice and screen | While Live is on: about 1 frame a second while you talk |
 | DeepSeek, if it is your model, no OpenAI key is saved and no speech model on this Mac is selected | Push-to-talk audio | Per push to talk |
+| Google, if Gemini is your model, no OpenAI key is saved and no speech model on this Mac is downloaded | Push-to-talk audio | Per push to talk |
 | OpenAI, if its key is saved | Push-to-talk audio, unless a speech model on this Mac is selected; the action and frame for the safety check | Per push to talk; per click or typed text |
+
+With "Start before I let go of the keys" on (Settings > Voice), a company that gets your push-to-talk audio can get it up to 3 extra times per push, each time you pause.
 
 A local model keeps it all on your Mac. Settings > Privacy switches between the whole screen and Private mode.
 
@@ -565,7 +567,7 @@ Replace the example URL with your gateway URL; for a gateway on another host, us
 
 **The app says it cannot find its brain.** Run `make app` in the Mino folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** Yes, in preview. Next to the Mac app, v0.3.0 ships a Windows installer (an MSI, not signed yet) and a Linux AppImage (X11 and Wayland), on the [releases page](https://github.com/walidboulanouar/freefall/releases/latest). On both, nothing is captured or sent before you agree to the services named. Both still need more testing on real machines, so expect rough edges and please report what you find.
+**Windows or Linux?** Yes, in preview: a Windows client and a Linux client (X11 and Wayland) are in `clients/`. They have no packaged download yet. On both, nothing is captured or sent before you agree to the services named. Both still need more testing on real machines, so expect rough edges and please report what you find.
 
 <a id="intel-mac"></a>**Intel Mac?** Not supported, and not tested; Mino says so plainly instead of failing. `Mino-macOS.dmg` is built for Apple silicon only. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). Mino does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 

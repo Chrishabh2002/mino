@@ -26,27 +26,28 @@ public struct DropShape: Shape {
 /// Inner glyph, in place of the face: pause bars or "!".
 struct BuddyGlyph: View {
     let state: BuddyState
+    var k: CGFloat = 1
     var body: some View {
         Group {
             switch state {
             case .paused, .waiting:
-                HStack(spacing: 2.2) {
-                    RoundedRectangle(cornerRadius: 0.8).frame(width: 2.2, height: 7)
-                    RoundedRectangle(cornerRadius: 0.8).frame(width: 2.2, height: 7)
+                HStack(spacing: 2.2 * k) {
+                    RoundedRectangle(cornerRadius: 0.8 * k).frame(width: 2.2 * k, height: 7 * k)
+                    RoundedRectangle(cornerRadius: 0.8 * k).frame(width: 2.2 * k, height: 7 * k)
                 }
             case .error:
-                Text("!").font(.system(size: 10, weight: .heavy))
+                Text("!").font(.system(size: 10 * k, weight: .heavy))
             default:
                 EmptyView()
             }
         }
         .foregroundStyle(.white)
-        .position(x: 16, y: 16)
+        .position(x: 16 * k, y: 16 * k)
         .transition(.scale.combined(with: .opacity))
     }
 }
 
-/// The companion body with its state effects. 28 x 28, tip at (3, 3).
+/// The companion body with its state effects, `size` square. In 28ths of it the tip is at (3, 3).
 public struct BuddyView: View {
     public let state: BuddyState
     public var micLevel: Double = 0
@@ -54,10 +55,13 @@ public struct BuddyView: View {
     public var breath: Double = 0
     public var burst: Double? = nil  // seconds since a done burst started
     public var mood: BuddyMood = .awake  // only while idle
+    /// Drawn at this size, not zoomed to it, so it stays sharp.
+    public var size: CGFloat = Theme.Buddy.size
 
     public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0, burst: Double? = nil,
-                mood: BuddyMood = .awake)
+                mood: BuddyMood = .awake, size: CGFloat = Theme.Buddy.size)
     {
+        self.size = size
         self.state = state
         self.micLevel = micLevel
         self.time = time
@@ -115,29 +119,29 @@ public struct BuddyView: View {
     }
 
     public var body: some View {
-        let reduce = Theme.Motion.reduce
+        let reduce = Theme.Motion.reduce, k = size / Theme.Buddy.size
         ZStack {
             if state == .listening {
                 let lv = micLevel
-                Circle().stroke(Theme.Palette.canopy, lineWidth: 1.6)
-                    .frame(width: 22, height: 22)
+                Circle().stroke(Theme.Palette.canopy, lineWidth: 1.6 * k)
+                    .frame(width: 22 * k, height: 22 * k)
                     .scaleEffect(reduce ? 1.3 : 1 + lv * 0.9)
                     .opacity(reduce ? 0.2 + lv * 0.5 : 0.55)
-                    .position(x: 16, y: 16)
+                    .position(x: 16 * k, y: 16 * k)
                 if !reduce {
-                    Circle().stroke(Theme.Palette.canopy, lineWidth: 1.2)
-                        .frame(width: 22, height: 22)
+                    Circle().stroke(Theme.Palette.canopy, lineWidth: 1.2 * k)
+                        .frame(width: 22 * k, height: 22 * k)
                         .scaleEffect(1.3 + lv * 1.3)
                         .opacity(0.22)
-                        .position(x: 16, y: 16)
+                        .position(x: 16 * k, y: 16 * k)
                 }
             }
             if let b = burst, b < 0.6 {
-                Circle().stroke(Theme.Palette.landed, lineWidth: 2)
-                    .frame(width: 22, height: 22)
+                Circle().stroke(Theme.Palette.landed, lineWidth: 2 * k)
+                    .frame(width: 22 * k, height: 22 * k)
                     .scaleEffect(0.6 + 1.6 * (b / 0.6))
                     .opacity(0.5 * (1 - b / 0.6))
-                    .position(x: 16, y: 16)
+                    .position(x: 16 * k, y: 16 * k)
             }
             ZStack {
                 if case .music = mood { HeadphoneBand() }
@@ -145,26 +149,26 @@ public struct BuddyView: View {
                 GlassDrop().opacity(state.usesCanopy ? 1 : 0)
                 GlassDrop(state: state).opacity(state.usesCanopy ? 0 : 1)
                 if state == .thinking {
-                    ShimmerBand(time: time).frame(width: 28, height: 28).clipped().mask(DropShape())
+                    ShimmerBand(time: time, k: k).frame(width: size, height: size).clipped().mask(DropShape())
                 }
                 if Theme.Accessibility.increaseContrast {
-                    DropShape().stroke(Theme.Palette.ink.opacity(0.6), lineWidth: 2.6)
+                    DropShape().stroke(Theme.Palette.ink.opacity(0.6), lineWidth: 2.6 * k)
                 }
-                DropShape().stroke(.white.opacity(0.95), lineWidth: 1.3)
-                if face == nil { BuddyGlyph(state: state) }
+                DropShape().stroke(.white.opacity(0.95), lineWidth: 1.3 * k)
+                if face == nil { BuddyGlyph(state: state, k: k) }
             }
-            .frame(width: 28, height: 28)
+            .frame(width: size, height: size)
             // An overlay: the face's canvas is wider than the drop and must not stretch it.
-            .overlay { face?.frame(width: 28 + 2 * BuddyFace.margin, height: 28 + 2 * BuddyFace.margin) }
+            .overlay { face?.frame(width: size + 2 * BuddyFace.margin * k, height: size + 2 * BuddyFace.margin * k) }
             .scaleEffect(x: 1 - 0.05 * hop, y: 1 + 0.07 * hop, anchor: .bottom)
             .rotationEffect(.degrees(lean), anchor: UnitPoint(x: 16 / 28, y: 24 / 28))
-            .offset(y: -3 * hop)
+            .offset(y: -3 * k * hop)
         }
-        .frame(width: 28, height: 28)
+        .frame(width: size, height: size)
         .compositingGroup()
-        .shadow(color: glow.0, radius: glow.1, y: glow.2)
+        .shadow(color: glow.0, radius: glow.1 * k, y: glow.2 * k)
         .scaleEffect(1 + 0.035 * breath, anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
-        .offset(y: -1.5 * breath)
+        .offset(y: -1.5 * k * breath)
         .animation(.easeInOut(duration: Theme.Duration.fast), value: state)
         .accessibilityHidden(true)
     }
@@ -177,15 +181,16 @@ extension BuddyState {
 /// A light band sweeping across at 115 degrees every 1.1 s.
 struct ShimmerBand: View {
     let time: Double
+    var k: CGFloat = 1
     var body: some View {
         let phase: Double = time.truncatingRemainder(dividingBy: 1.1) / 1.1
         let colors: [Color] = [Color.clear, Color.white.opacity(0.8), Theme.Palette.sky.opacity(0.5), Color.clear]
-        let x: CGFloat = -24 + 48 * CGFloat(phase)
+        let x: CGFloat = (-24 + 48 * CGFloat(phase)) * k
         return LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
-            .frame(width: 14, height: 48)
+            .frame(width: 14 * k, height: 48 * k)
             .rotationEffect(.degrees(25))
             .offset(x: x)
-            .frame(width: 28, height: 28)
+            .frame(width: 28 * k, height: 28 * k)
     }
 }
 

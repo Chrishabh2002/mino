@@ -58,6 +58,13 @@ import Testing
             let out = Executor(mode: mode).executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
             #expect(!out.ok && out.error == (mode == .guide ? Executor.guideRefusal : "no_target_app") && out.planned.isEmpty)
         }
+        // The whole screen shared: the table names the app, but the element is
+        // re-read first, and one that is gone is never pressed.
+        let screen = Executor(mode: .background, poster: RecordingPoster())
+        screen.screenElements = true
+        #expect(screen.executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil).error == "stale_target")
+        let wrong = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 2)
+        #expect(screen.executeElement(.pressElement(n: 1), node: node, expected: wrong, mapping: nil).error == "off_target_element")
         // The element belongs to another process than the target: refused before any AX read or action.
         let finder = Executor(mode: .background, targetApp: "com.apple.finder")
         if Apps.find("com.apple.finder") != nil {

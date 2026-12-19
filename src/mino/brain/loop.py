@@ -23,7 +23,7 @@ from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
-from .. import draw
+from .. import draw, sites
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -109,6 +109,8 @@ BACKGROUND_OPENED = (
     "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
     "again to bring it forward; carry on with the task, or write done if opening it was the task."
 )
+# Told after `open "YouTube"` found no app and its website was opened instead.
+OPENED_INSTEAD = "{line}: no app or folder has that name here, so {what} was opened instead. Do not open it again."
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -1473,6 +1475,35 @@ class Brain:
                 if res.error == STOPPED_BEFORE_SEND:
                     self._skip_stopped(cmd, timing, held)
                     return
+        if cmd.verb == "open" and res.error and res.error.startswith("open_not_found"):
+            # "YouTube" is a website and "chrome" is called Google Chrome: try
+            # what people mean by the name before calling it not found. Failing
+            # here sent the model off to click around the screen for it.
+            for other in sites.alternatives(cmd.args["text"]):
+                tried = replace(
+                    cmd, args={**cmd.args, "text": other}, raw=f"open {quote(other)}", source=cmd.as_written
+                )
+                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                again = await self.gate.assess(tried, frame, context, **(plan or {}))
+                verdict = await self._finalize(tried, again)  # its own check: a link is not an app
+                timing.extra["verdict"] = verdict.action
+                if verdict.action == "deny":
+                    res = ExecResult(tried, error=f"denied: {verdict.reason}")
+                    break
+                if self._stopping():
+                    self._skip_stopped(cmd, timing, held)
+                    return
+                res = await self.executor.execute(tried, frame)
+                if res.error == STOPPED_BEFORE_SEND:
+                    self._skip_stopped(cmd, timing, held)
+                    return
+                if res.error is None:
+                    self.print(f"  {cmd.raw}: not an app here, opened {other}")
+                    self._log("open_instead", line=cmd.raw, opened=other)
+                    self.feedback.append(OPENED_INSTEAD.format(line=cmd.as_written, what=other))
+                    cmd = tried
+                if res.error is None or not res.error.startswith("open_not_found"):
+                    break
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if moves_focus(cmd):
             self._note_focus_moved()
@@ -1507,9 +1538,9 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
-            if self.cfg.background and res.opened_kind == "app":
-                # Background never brings an app forward, so the next
-                # screenshot still shows the old app in front. Without this a
+            if self.cfg.background and res.opened_kind == "app" and not res.opened_front:
+                # It stayed behind the window in front (one shared app), so the
+                # next screenshot still shows the old app. Without this a
                 # model opened the app again and again ("switch to safari"
                 # repeated for 23 s, public benchmark).
                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
@@ -2117,8 +2148,8 @@ class Brain:
         this turn planned on: the same elements, names, values, places and
         states. The client reads the tree again after every frame it sends,
         so this costs a short wait (at most 200 ms), not an upload. False
-        whenever it cannot tell: no table this turn (full-screen sessions
-        send none), no read for this frame yet, a window that opened or
+        whenever it cannot tell: no table this turn (clients that share the
+        whole screen may send none), no read for this frame yet, a window that opened or
         closed, or a frame of another size."""
         planned = self.table
         if planned is None or self.elements is None or base is None:
@@ -2269,8 +2300,8 @@ class Brain:
     def _app_check(self) -> str | None:
         """After `open "X"`: why the screen does not show X in front, or None.
         Unknown (no report, dry run) is None: step_done still judges the frame.
-        Only where `open` activates the app (Drive). Background opens it
-        without bringing it forward, so another app in front is normal there."""
+        Only where `open` always activates the app (Drive). In Background the
+        user may have gone back to another app, so one in front is normal."""
         if self._opened is None or self.cfg.dry_run or self.cfg.background:
             return None
         front = self.frontmost_app()

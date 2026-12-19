@@ -68,16 +68,19 @@ struct OverlayRootView: View {
     var body: some View {
         let pose = model.pose
         let tip = local(pose.tip)
-        let center = CGPoint(x: tip.x + Theme.Buddy.tipToCenter.width, y: tip.y + Theme.Buddy.tipToCenter.height)
-        let onThisScreen = CGRect(origin: .zero, size: size).insetBy(dx: -60, dy: -60).contains(tip)
+        // It grows away from its tip, which stays on the target.
+        let side = Theme.Buddy.onScreen.points, k = side / Theme.Buddy.size
+        let center = CGPoint(x: tip.x + Theme.Buddy.tipToCenter.width * k, y: tip.y + Theme.Buddy.tipToCenter.height * k)
+        let reach = DropShape.radius * (k - 1)  // the body's edge is this much further from its centre
+        let onThisScreen = CGRect(origin: .zero, size: size).insetBy(dx: -32 - side, dy: -32 - side).contains(tip)
         ZStack(alignment: .topLeading) {
             Color.clear
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
             if !pose.trail.isEmpty && !Theme.Motion.reduce {
                 Canvas { ctx, _ in
                     for d in pose.trail {
-                        let p = local(d.point)
-                        ctx.fill(Path(ellipseIn: CGRect(x: p.x - d.size / 2, y: p.y - d.size / 2, width: d.size, height: d.size)),
+                        let p = local(d.point), w = d.size * k
+                        ctx.fill(Path(ellipseIn: CGRect(x: p.x - w / 2, y: p.y - w / 2, width: w, height: w)),
                                  with: .color(Theme.Palette.canopy.opacity(d.alpha)))
                     }
                 }
@@ -94,28 +97,28 @@ struct OverlayRootView: View {
             }
             if model.visible && onThisScreen {
                 BuddyView(state: model.state, micLevel: model.micLevel, time: pose.time, breath: pose.breath,
-                          burst: model.burstStart.map { pose.time - $0 }, mood: pose.mood)
+                          burst: model.burstStart.map { pose.time - $0 }, mood: pose.mood, size: side)
                     .scaleEffect(pose.scale, anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
                     .rotationEffect(.degrees(pose.tilt), anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
-                    .position(x: tip.x - 3 + 14 + pose.shake, y: tip.y - 3 + 14)
+                    .position(x: tip.x + (14 - 3) * k + pose.shake, y: tip.y + (14 - 3) * k)
                     .allowsHitTesting(false)
                 if let b = model.bubble {
-                    let flip = center.x + 24 + 240 > size.width
+                    let flip = center.x + 24 + reach + 240 > size.width
                     let w: CGFloat = 264, h: CGFloat = 140
-                    // Tail tip sits 16 pt from the body centre (bubble edge 24 pt).
-                    let x = flip ? center.x - 16 - w / 2 : center.x + 16 + w / 2
+                    // At 28 pt the tail tip sits 16 pt from the body centre (bubble edge 24 pt).
+                    let x = flip ? center.x - 16 - reach - w / 2 : center.x + 16 + reach + w / 2
                     SpeechBubble(bubble: b, time: pose.time, tailOnLeft: !flip)
                         .frame(width: w, height: h, alignment: flip ? .trailing : .leading)
                         .position(x: x, y: center.y)
                         .allowsHitTesting(false)
                 }
-                // Pill: centred on the body centre, its centre 22 pt + half height below it.
+                // Pill: centred on the body centre, its centre 22 pt + half height below it at 28 pt.
                 PillContent(model: model, time: pose.time)
                     .background(GeometryReader { g in
                         Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
                     })
                     .frame(width: 600, height: 60)
-                    .position(x: center.x, y: center.y + Theme.Buddy.pillGap + 15)
+                    .position(x: center.x, y: center.y + Theme.Buddy.pillGap + reach + 15)
             }
         }
         .coordinateSpace(name: "overlay")

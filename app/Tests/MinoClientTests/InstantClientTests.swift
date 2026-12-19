@@ -23,7 +23,15 @@ import Testing
             opens.calls.append((t, activate))
             return nil
         }
+        Self.offline(e)
         return e
+    }
+
+    /// Nothing on this Mac is brought forward, and nothing waits for it.
+    static func offline(_ e: Executor) {
+        e.activateApp = { _ in }
+        e.frontmostPID = { nil }
+        e.openFrontWait = 0
     }
 
     @Test func webAndDraftUseOnlyTheWorkspace() throws {
@@ -44,13 +52,145 @@ import Testing
         }
     }
 
-    @Test func backgroundLinksRouteToTheHandlerWithoutActivatingIt() {
+    /// "Open YouTube" opened the page behind the window the user was in: the
+    /// next screenshot still showed the old window, and the next click landed
+    /// there. With the whole screen shared the browser now comes to the front.
+    @Test func backgroundLinksBringTheBrowserToTheFront() {
         let opens = Opens()
         let e = executor(.background, opens: opens)
         e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Browser.app") }
         e.runningPID = { $0 == "/Applications/Browser.app" ? 4242 : nil }
+        e.frontmostPID = { 4242 }
+        let out = e.execute(.open(target: "https://example.com"), mapping: nil)
+        #expect(out.ok && out.observed["front"] == "yes")
+        #expect(e.lastPID == 4242 && opens.calls.first?.1 == true)
+    }
+
+    /// macOS can leave the opened app behind: it is asked forward once, and
+    /// the brain hears "front" only when it really is.
+    @Test func anOpenedAppLeftBehindIsAskedForwardOnce() {
+        let opens = Opens()
+        let e = executor(.background, opens: opens)
+        e.runningPID = { _ in 4242 }
+        e.openFrontWait = 0.5
+        var asked: [pid_t] = []
+        e.activateApp = { asked.append($0) }
+        e.frontmostPID = { asked.isEmpty ? 7 : 4242 }
+        #expect(e.execute(.open(target: "Safari"), mapping: nil).observed["front"] == "yes")
+        #expect(asked == [4242])
+
+        let stuck = executor(.background, opens: opens)
+        stuck.runningPID = { _ in 4242 }
+        stuck.frontmostPID = { 7 }
+        let out = stuck.execute(.open(target: "Safari"), mapping: nil)
+        #expect(out.ok && out.observed["front"] == nil && stuck.lastPID == 4242)
+    }
+
+    /// One shared app: opening it never takes the user's focus.
+    @Test func aBackgroundSessionWithOneAppLeavesItBehind() {
+        let opens = Opens()
+        let e = executor(.background, target: "FixtureApp", opens: opens)
+        e.runningPID = { _ in 4242 }
+        e.frontmostPID = { 4242 }
+        e.activateApp = { _ in Issue.record("brought an app forward") }
+        let out = e.execute(.open(target: "FixtureApp"), mapping: nil)
+        #expect(out.ok && out.observed["front"] == nil)
+        #expect(opens.calls.map(\.1) == [false])
+    }
+
+    /// A browser that is not running yet: the keys after the link wait for it
+    /// and never go to the app in front.
+    @Test func keysAfterALinkWaitForTheBrowser() {
+        let opens = Opens()
+        let e = executor(.background, opens: opens)
+        e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Browser.app") }
+        e.runningPID = { _ in nil }
+        e.launchWait = 0.05
         #expect(e.execute(.open(target: "https://example.com"), mapping: nil).ok)
-        #expect(e.lastPID == 4242 && opens.calls.first?.1 == false)
+        #expect(e.lastPID == nil && e.launchingPath == "/Applications/Browser.app")
+        #expect(e.targetPID(at: nil) == nil)
+    }
+
+    /// Events posted to one process never reach the Dock: a click on the
+    /// Chrome icon went to the window under the Dock instead.
+    @Test func aClickOnTheDockPressesItsIconAndNothingElse() {
+        let poster = RecordingPoster()
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        let e = Executor(mode: .background, poster: poster)
+        e.windowOwner = { _ in 999 }
+        e.runningPID = { $0 == "/Applications/Browser.app" ? 4242 : nil }
+        var presses: [Bool] = []
+        e.dockClick = { p, press in
+            guard p.y >= 90 else { return .notDock }
+            presses.append(press)
+            return press ? .pressed(app: "/Applications/Browser.app") : .refused
+        }
+        let out = e.execute(.click(x: 50, y: 95, button: .left, count: 1), mapping: m)
+        #expect(out.ok && out.via == "ax-press" && e.lastPID == 4242)
+        for cmd in [Command.click(x: 50, y: 95, button: .right, count: 1), .double(x: 50, y: 95), .drag(x1: 50, y1: 95, x2: 5, y2: 5)] {
+            #expect(e.execute(cmd, mapping: m).error?.hasPrefix("dock_item") == true)
+        }
+        #expect(presses == [true, false, false, false])
+        #expect(poster.log.isEmpty && e.lastPID == 4242)
+        // A session limited to one app never touches the Dock.
+        let one = Executor(mode: .background, targetApp: "no such app", poster: RecordingPoster())
+        one.dockClick = { _, _ in Issue.record("looked at the Dock"); return .notDock }
+        #expect(one.execute(.click(x: 50, y: 95, button: .left, count: 1), mapping: m).error == "no_target_app")
+    }
+
+    static func row(_ pid: Int32, layer: Int = 0, _ r: CGRect, alpha: Double = 1) -> [String: Any] {
+        [kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowLayer as String: NSNumber(value: layer),
+         kCGWindowAlpha as String: NSNumber(value: alpha),
+         kCGWindowBounds as String: ["X": r.minX, "Y": r.minY, "Width": r.width, "Height": r.height]]
+    }
+
+    @Test func theWindowUnderAPointIsTheOneAClickIsMeantFor() {
+        let screen = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let rows = [Self.row(1, layer: 20, screen), Self.row(10, layer: 101, CGRect(x: 300, y: 30, width: 200, height: 400)),
+                    Self.row(30, layer: 3, screen), Self.row(10, CGRect(x: 0, y: 30, width: 400, height: 500)),
+                    Self.row(20, CGRect(x: 0, y: 30, width: 1000, height: 700))]
+        func top(_ x: Double, _ y: Double, front: pid_t? = 10) -> pid_t? { Apps.topWindow(rows, at: CGPoint(x: x, y: y), front: front)?.pid }
+        #expect(top(100, 100) == 10)
+        #expect(top(800, 100) == 20)  // the Dock (20) and a full-screen overlay (3) let clicks through
+        #expect(top(450, 100) == 10)  // the front app's open menu hangs over the other app
+        #expect(top(450, 100, front: 20) == 20)
+        #expect(top(900, 790) == nil)
+        #expect(Apps.topWindow(rows, at: CGPoint(x: 100, y: 100), front: 10, excluding: [10])?.pid == 20)
+    }
+
+    /// Whole screen shared: only controls someone can see are listed.
+    @Test func elementsBehindAnotherWindowAreNotListed() {
+        func entry(_ name: String, _ x: Double, _ y: Double, layer: String? = nil) -> ElementEntry<CGRect?> {
+            let info = AXElementInfo(role: "AXButton", title: name, x: Int(x), y: Int(y), w: 20, h: 20, layer: layer)
+            let snap = ElementSnapshot(role: "AXButton", name: name, frame: [x, y, 20, 20], enabled: true, pid: 10)
+            return ElementEntry(info: info, actionable: true, snapshot: snap, ref: nil)
+        }
+        let a = CGRect(x: 0, y: 0, width: 400, height: 400), b = CGRect(x: 200, y: 0, width: 600, height: 400)
+        let other = CGRect(x: 0, y: 300, width: 800, height: 100)
+        let rows = [Self.row(20, other), Self.row(10, a), Self.row(10, b)]
+        var front = entry("Front", 250, 50), behind = entry("Behind", 250, 90), beside = entry("Beside", 700, 50)
+        front.ref = a
+        behind.ref = b  // in the app's other window, under its front one
+        beside.ref = b
+        let covered = entry("Covered", 250, 340), menu = entry("Menu item", 250, 120, layer: "menu")
+        let seen = ElementReader.visible([front, behind, beside, covered, menu], pid: 10, rows: rows) { $0 }
+        #expect(seen.compactMap(\.info.title) == ["Front", "Beside", "Menu item"])
+    }
+
+    /// What the client tells the brain, and what it needs back before it
+    /// sends the front app's elements.
+    @Test func onlyAWholeScreenSessionOpensInFrontAndListsTheFrontApp() {
+        var c = SessionConfig()
+        c.captureMode = .screen
+        let whole = ClientSession(config: c)
+        #expect(whole.capabilities.contains("open.front") && whole.capabilities.contains("ax.elements.screen"))
+        c.targetApp = "FixtureApp"
+        let limited = ClientSession(config: c)
+        #expect(!limited.capabilities.contains("open.front") && !limited.capabilities.contains("ax.elements.screen"))
+        c.targetApp = nil
+        c.captureMode = .app
+        #expect(!ClientSession(config: c).capabilities.contains("open.front"))
+        #expect(!whole.executor.screenElements)
     }
 
     @Test func privateLinksRequireTheBoundBrowser() throws {
@@ -112,12 +252,12 @@ import Testing
         var out = executor(.dryRun, opens: opens).execute(.open(target: "Safari"), mapping: nil)
         #expect(out.ok && out.via == "dry-run" && out.observed["open"] == "app" && out.planned.isEmpty)
         #expect(opens.calls.isEmpty)
-        // Background opens without bringing it forward; drive brings it forward.
+        // Background and drive both bring it forward when no app limits the session.
         out = executor(.background, opens: opens).execute(.open(target: "Safari"), mapping: nil)
         #expect(out.ok && out.via == "workspace")
         out = executor(.drive, opens: opens).execute(.open(target: "downloads"), mapping: nil)
         #expect(out.ok && out.observed["open"] == "folder")
-        #expect(opens.calls.map(\.1) == [false, true])
+        #expect(opens.calls.map(\.1) == [true, true])
         // Not found, in every mode, and no event is ever posted (Guide refuses
         // before it even looks the name up).
         for mode in InputMode.allCases {
@@ -128,19 +268,19 @@ import Testing
         #expect(opens.calls.count == 2)
     }
 
-    /// Background mode stopped on step 1 with `no_target_app`: `open "Safari"`
-    /// opened it without bringing it forward, and the next key had nowhere to
-    /// go. The app just opened now receives keys and typing.
+    /// Background mode stopped on step 1 with `no_target_app`: after `open
+    /// "Safari"` the next key had nowhere to go. The app just opened now
+    /// receives keys and typing.
     @Test func afterABackgroundOpenKeysGoToThatApp() {
         let opens = Opens()
         let e = executor(.background, opens: opens)
-        e.runningPID = { $0 == "/Applications/Safari.app" ? 4242 : nil }
+        e.runningPID = { [Executor.finderPath: 77, "/Applications/Safari.app": 4242][$0] }
         #expect(e.lastPID == nil)
         #expect(e.execute(.open(target: "Safari"), mapping: nil).ok)
         #expect(e.lastPID == 4242 && e.targetPID(at: nil) == 4242)
-        // A folder opens in Finder and names no app to type into.
+        // A folder opens in Finder, which then gets the keys.
         #expect(e.execute(.open(target: "downloads"), mapping: nil).ok)
-        #expect(e.lastPID == 4242)
+        #expect(e.lastPID == 77)
         // An app not in the running list yet (still launching): keys wait for
         // it and never go to the app used before (see the test below).
         e.runningPID = { _ in nil }
@@ -166,6 +306,7 @@ import Testing
         let poster = RecordingPoster()
         let e = Executor(mode: .background, poster: poster)
         e.preferAX = false
+        Self.offline(e)
         e.resolveOpen = { _ in .app(path: "/System/Applications/Calculator.app") }
         e.performOpen = { t, activate in opens.calls.append((t, activate)); return nil }
         var looks = 0
@@ -174,7 +315,6 @@ import Testing
             return path == "/System/Applications/Calculator.app" && looks > 3 ? 4343 : nil
         }
         #expect(e.execute(.open(target: "Calculator"), mapping: nil).ok)
-        #expect(opens.calls.first?.1 == false)  // Background: not brought forward
         #expect(e.lastPID == nil && e.launchingPath == "/System/Applications/Calculator.app")
         let typed = e.execute(.type(text: "2+2="), mapping: nil)
         #expect(typed.ok && typed.via == "pid-events")
@@ -184,6 +324,7 @@ import Testing
         // Never shows up: nothing is typed anywhere.
         let never = Executor(mode: .background, poster: RecordingPoster())
         never.preferAX = false
+        Self.offline(never)
         never.launchWait = 0.1
         never.resolveOpen = { _ in .app(path: "/System/Applications/Calculator.app") }
         never.performOpen = { _, _ in nil }

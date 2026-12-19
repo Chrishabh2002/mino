@@ -27,6 +27,14 @@ enum Shots {
             app.appearance = NSAppearance(named: argv[i + 1] == "dark" ? .darkAqua : .aqua)
         }
         let state = sample()
+        if argv.contains("--no-keys") {  // a first install: Gemini picked, no key saved
+            state.keyIsSaved = { _ in false }
+            state.provider = "Gemini"
+            state.model = BrainLaunch.provider(named: "Gemini").defaultModel
+            state.status = .off
+            state.tasks = []
+        }
+        if argv.contains("--idle") { state.tasks.removeAll { $0.state == "active" } }
         let w: NSWindow
         switch name {
         case "popover", "popover-demo":
@@ -54,8 +62,18 @@ enum Shots {
             w.contentViewController = NSHostingController(rootView: OnboardingView(state: state, flow: .walked(to: step)))
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
+        case "openrouter-models":  // the real public list, no key sent
+            w = NSWindow(contentViewController: NSHostingController(
+                rootView: OpenRouterBrowser(current: state.model) { _ in }))
         default:
             w = AppWindows.make(name, state: state)
+            if name == "settings", let i = argv.firstIndex(of: "--height"), i + 1 < argv.count, let h = Double(argv[i + 1]) {
+                w.contentViewController = NSHostingController(rootView: SettingsView(state: state, height: h))
+            }
+            // `--pane models`: the Settings pane to show.
+            if let i = argv.firstIndex(of: "--pane"), i + 1 < argv.count {
+                state.settingsPane = SettingsView.Pane.allCases.first { $0.rawValue.lowercased() == argv[i + 1].lowercased() }
+            }
         }
         w.level = .floating
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -95,6 +113,7 @@ enum Shots {
         s.model = "anthropic/claude-haiku-5.5"
         s.keyIsSaved = { _ in true }  // and no Keychain read
         s.chatgptSignIn = .missing  // and the Codex CLI is never run for a shot
+        s.listOllamaModels = { $0([]) }  // nor Ollama asked
         s.status = .connected
         s.label = .waiting
         s.mode = .background

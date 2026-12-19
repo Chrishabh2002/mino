@@ -98,6 +98,7 @@ public enum Theme {
     }
 
     public enum Buddy {
+        /// The box the companion is drawn in; the other lengths here are for this size.
         public static let size: CGFloat = 28
         public static let tip = CGPoint(x: 3, y: 3)
         public static let tipToCenter = CGSize(width: 13, height: 13)
@@ -111,6 +112,14 @@ public enum Theme {
             public var factor: Double { self == .slow ? 0.65 : self == .fast ? 1.6 : 1 }
         }
         nonisolated(unsafe) public static var speed: Speed = .normal
+
+        /// How large the companion is on screen (Settings > General). At
+        /// `size`, 28 pt, its face was too small to read on a desktop display.
+        public enum Size: String, CaseIterable, Sendable {
+            case small, normal, large
+            public var points: CGFloat { self == .small ? 28 : self == .large ? 84 : 56 }
+        }
+        nonisolated(unsafe) public static var onScreen: Size = .normal
         public static func arcLift(_ d: CGFloat) -> CGFloat { min(d * 0.22, 110) }
         public static let trailSamples = 12
         public static let trailStep: Double = 0.022

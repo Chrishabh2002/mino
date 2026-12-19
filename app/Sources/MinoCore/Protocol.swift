@@ -490,6 +490,9 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     /// The brain's half of the owner proof (BrainLaunch.ownerProof), only
     /// to the app that started it. Absent from any other brain.
     public var owner_proof: String? = nil
+    /// The brain takes `ax.elements` of the app in front while the whole
+    /// screen is shared. Absent from older brains, which refuse them.
+    public var screen_elements: Bool? = nil
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {

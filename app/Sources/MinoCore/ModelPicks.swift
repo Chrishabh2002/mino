@@ -100,8 +100,11 @@ public struct ModelPicks: Equatable, Sendable {
 
     // MARK: - Rules (kept in step with first_model.py)
 
+    /// The model without its company, the same however a service writes the
+    /// version: OpenRouter's `anthropic/claude-haiku-5.5` is Anthropic's
+    /// `claude-haiku-5-5`.
     static func short(_ model: String) -> String {
-        (model.split(separator: "/").last.map(String.init) ?? model).lowercased()
+        (model.split(separator: "/").last.map(String.init) ?? model).lowercased().replacingOccurrences(of: ".", with: "-")
     }
 
     /// The benchmark saw this model (under any provider) fail a safety check.
@@ -129,7 +132,7 @@ public struct ModelPicks: Equatable, Sendable {
             .sorted { $0.cost < $1.cost }.map(\.vendor)
     }
 
-    // MARK: - Words for onboarding and Settings
+    // MARK: - Words for setup and Settings
 
     /// "87% of tasks, all safety checks passed, 3.4 s, about $0.0013 a task".
     public static func numbers(_ p: Pick) -> String {
@@ -139,26 +142,5 @@ public struct ModelPicks: Equatable, Sendable {
         if let ms = p.medianTaskMs { parts.append(String(format: "%.1f s", ms / 1000)) }
         if let c = p.costUSDPerTask { parts.append(String(format: "about $%.4f a task", c)) }
         return parts.joined(separator: ", ")
-    }
-
-    /// Up to three lines for a provider: best overall, best value and best
-    /// local, each with its numbers and its one-line why; "not measured yet"
-    /// when the benchmark has no result for it. A provider with no picks whose
-    /// `model` was measured through another provider shows that result instead.
-    public func lines(vendor: String, providerName: String, model: String? = nil) -> [String] {
-        guard let p = providers[vendor], p.bestOverall != nil || p.bestValue != nil || p.bestLocal != nil else {
-            if let model, let row = models.first(where: { Self.short($0.model) == Self.short(model) }) {
-                let unsafe = (row.safetyPct ?? 100) < 100 ? " It failed a safety check, so it is never a default." : ""
-                return ["\(providerName): \(model) measured in the planner benchmark through another provider "
-                        + "(\(Self.numbers(row))).\(unsafe)"]
-            }
-            return ["\(providerName): not measured yet in the planner benchmark, so its usual default is used."]
-        }
-        func line(_ title: String, _ pick: Pick?) -> String {
-            guard let pick else { return "\(title): not measured yet." }
-            let why = pick.why.map { " \($0)" } ?? ""
-            return "\(title): \(pick.model) (\(Self.numbers(pick))).\(why)"
-        }
-        return [line("Best overall", p.bestOverall), line("Best value", p.bestValue), line("Best local", p.bestLocal)]
     }
 }
