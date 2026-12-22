@@ -266,8 +266,12 @@ public final class DrawOverlayController {
         publish()
     }
 
+    /// Frames hold the drawings in this session (SessionConfig.modelSeesDrawings).
+    /// Apart from `visibleToModel`, so the user's own recordings keep showing them.
+    public var inFrames = true { didSet { if inFrames != oldValue { publish() } } }
+
     func publish() {
-        OwnWindows.setDrawWindows(windowNumbers, visible: visibleToModel)
+        OwnWindows.setDrawWindows(windowNumbers, visible: visibleToModel && inFrames)
         NotificationCenter.default.post(name: Self.windowsChanged, object: nil)
     }
 

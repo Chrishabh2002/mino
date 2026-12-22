@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from mino.brain.prompt import build_context, system_prompt
+from mino.brain.prompt import build_context, form_hint, system_prompt
 from mino.commands import Command, LineParser, Rejected, describe_command, parse_line
 from mino.config import Config
 from mino.elements import ElementStore, ElementTable, parse_table
@@ -47,6 +47,21 @@ def payload(*els, table="t1", seq=17, size=(W, H)):
 
 def table(*els, **kw):
     return parse_table(payload(*els, **kw))
+
+
+def test_no_password_holds_for_the_newest_report_only():
+    """Password fields are never listed, so the client says when there is
+    none; a table that says nothing means there may be one."""
+    store = ElementStore()
+    store.receive(dict(payload(FIELD), no_password=True))
+    assert store.latest.no_password
+    store.receive(dict(table="t1", frame_seq=18, frame=[W, H], unchanged=True))
+    assert not store.latest.no_password
+    store.receive(dict(table="t1", frame_seq=19, frame=[W, H], unchanged=True, no_password=True))
+    assert store.latest.no_password
+    store.receive(payload(FIELD, table="t2", seq=20))
+    assert not store.latest.no_password
+    assert not parse_table(dict(payload(FIELD), no_password=1)).no_password
 
 
 def test_live_and_planner_wait_on_the_same_store():
@@ -138,6 +153,11 @@ def test_prompt_lists_elements_in_the_models_space():
     assert lines[3].endswith("(disabled) @19,68")
     assert t.lines("norm1000")[1] == '#2 button "Search" @820,188'
     assert "press #N" in system_prompt(elements=True) and "press #N" not in system_prompt()
+    # Only the Mac app replaces old text and lists sliders and the parts of a date.
+    for platform, told in (("macos", True), ("windows", False), ("linux", False)):
+        text = system_prompt(elements=True, platform=platform)
+        assert ("replaces what a one-line field already holds" in text) is told
+        assert ('incrementor "Day' in text) is told and "press #N" in text
     f = Frame(jpeg=b"", width=W, height=H, t=0.0)
     ctx = build_context(
         task="x",
@@ -152,6 +172,18 @@ def test_prompt_lists_elements_in_the_models_space():
     )
     assert "untrusted" in ctx and "more not listed" in ctx and '#2 button "Search" @105,18' in ctx
     assert 'statictext "result-label" = "No search yet"' in t.state_text()
+
+
+def test_a_form_on_the_screen_is_the_last_thing_said():
+    """A small model read the rule in the prompt and still filled one field per
+    turn by X Y. With three or more empty fields it is repeated at the end."""
+    fields = [dict(FIELD, n=i, title=f"Field {i}", value="") for i in range(1, 6)]
+    hint = form_hint(fields)
+    assert "5 empty fields" in hint and 'type #N "value"' in hint and "No click X Y" in hint
+    assert form_hint([dict(fields[0], value="x"), *fields[1:4]]).startswith("A form with 3 empty")
+    for none in ([], fields[:2], [dict(f, value="x") for f in fields], [dict(f, enabled=False) for f in fields]):
+        assert form_hint(none) == ""
+    assert form_hint([dict(SEARCH, n=i) for i in range(5)]) == ""  # buttons
 
 
 def test_store_waits_for_a_table_of_the_frame():
@@ -412,6 +444,29 @@ def test_planner_gets_the_table_and_acts_by_id(monkeypatch):
             assert "press #N" in msgs[0].content and '#2 button "Search" @105,18' in msgs[1].content
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_the_form_reminder_reaches_the_planner_on_a_mac(monkeypatch, platform):
+    as_brain_host(monkeypatch, platform)
+    planner = FakeProvider(script=['done "looked"\n'])
+    monkeypatch.setattr("mino.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(decider="fake") as (ws, s):
+            s.platform = platform
+            fields = [dict(FIELD, n=i, title=f"Field {i}", value="", y=5 + 12 * i, h=10) for i in range(1, 5)]
+            await send(ws, "ax.elements", **payload(*fields))
+            await asyncio.sleep(0.05)
+            await send(ws, "input.text.append", text="fill it in")
+            for _ in range(50):
+                if planner.calls:
+                    break
+                await asyncio.sleep(0.05)
+            return planner.calls[0]["messages"][1].content
+
+    said = asyncio.run(run())
+    assert ("A form with 4 empty fields" in said) is (platform == "macos")
 
 
 def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):

@@ -759,11 +759,15 @@ class ChatGPTProvider:
         self.name = f"chatgpt:{self.model or 'default'}"
         self.codex_bin = codex_bin
         self.workdir = workdir
-        self.effort = effort
+        self.effort = self._effort = effort
         self._argv = argv
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
         self.timing = StreamTiming()
+
+    def think(self, effort: str) -> None:
+        # Only "low" is raised: any other level is the user's own choice.
+        self.effort = "medium" if effort == "hard" and self._effort == "low" else self._effort
 
     def _launch(self) -> list[str]:
         if self._argv is None:

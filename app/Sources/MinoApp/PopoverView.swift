@@ -186,12 +186,21 @@ struct PopoverView: View {
                 .foregroundStyle(P.ink)
                 .focused($askFocused)
                 .onSubmit { state.ask(state.draft) }
+                .onAppear { takeCursor() }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in takeCursor() }
         }
         .padding(.leading, 6)
         .padding(.trailing, 8)
         .frame(height: 40)
         .background(RoundedRectangle(cornerRadius: Theme.Radius.field).fill(P.surfaceSunken))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field).stroke(askFocused ? P.canopy.opacity(0.6) : P.hairline, lineWidth: askFocused ? 1.5 : 0.5))
+    }
+
+    /// The box opens ready to type. The first time after a launch AppKit gave
+    /// the cursor to the popover itself, so the first words went nowhere.
+    /// One turn later, because the field joins its window after `onAppear`.
+    func takeCursor() {
+        DispatchQueue.main.async { askFocused = true }
     }
 
     /// The talk shortcut, in words, right under the field (users asked for a

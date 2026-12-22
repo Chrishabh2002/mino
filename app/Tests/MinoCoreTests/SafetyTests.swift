@@ -158,4 +158,65 @@ import Testing
         h.record(seq: 4, ts: 2.5, changedRect: nil)  // unknown region still counts
         #expect(h.isStale(seq: 1, now: 3.0, point: (100, 100)))
     }
+
+    // MARK: the place a click goes to, then and now
+
+    /// A white 1280 x 720 page with dark boxes at `boxes` (x, y, w, h).
+    private func page(_ boxes: [[Int]], display: UInt32 = 1) -> PictureSamples {
+        let (cols, rows) = (256, 160)
+        var v = [UInt8](repeating: 250, count: cols * rows)
+        for r in 0..<rows {
+            for c in 0..<cols {
+                let x = (c * 1280 + 640) / cols, y = (r * 720 + 360) / rows
+                if boxes.contains(where: { x >= $0[0] && x < $0[0] + $0[2] && y >= $0[1] && y < $0[1] + $0[3] }) { v[r * cols + c] = 30 }
+            }
+        }
+        return PictureSamples(cols: cols, rows: rows, values: v, width: 1280, height: 720,
+                              display: DisplayGeometry(id: display, x: 0, y: 0, widthPt: 1280, heightPt: 720, scale: 1))
+    }
+
+    /// The report: while the model thought (4 to 6 seconds), a text cursor
+    /// blinked and a clock moved. One box around both covered half the page,
+    /// so nearly every click was dropped and nothing got filled in.
+    @Test func aBlinkingCursorNeverDropsAClick() {
+        let button = [500, 300, 80, 24], caret = [376, 252, 6, 18], clock = [1200, 8, 60, 14]
+        var h = FrameHistory(staleMs: 1500)
+        h.record(seq: 1, ts: 0, changedRect: nil, samples: page([button]))
+        h.record(seq: 2, ts: 3, changedRect: [376, 8, 884, 262], samples: page([button, caret, clock]))
+        for p in [(376, 260), (700, 200), (540, 312)] { #expect(!h.isStale(seq: 1, now: 5, point: p)) }
+        // Without the samples the box is all there is.
+        var old = FrameHistory(staleMs: 1500)
+        old.record(seq: 1, ts: 0, changedRect: nil)
+        old.record(seq: 2, ts: 3, changedRect: [376, 8, 884, 262])
+        #expect(old.isStale(seq: 1, now: 5, point: (700, 200)))
+    }
+
+    @Test func aPlaceThatLooksDifferentDropsTheClick() {
+        let button = [500, 300, 80, 24]
+        func after(_ now: PictureSamples) -> Bool {
+            var h = FrameHistory(staleMs: 1500)
+            h.record(seq: 1, ts: 0, changedRect: nil, samples: page([button]))
+            h.record(seq: 2, ts: 3, changedRect: [0, 0, 1280, 720], samples: now)
+            return h.isStale(seq: 1, now: 5, point: (540, 312))
+        }
+        #expect(after(page([])))  // the button is gone
+        #expect(after(page([[500, 260, 80, 24]])))  // the page moved
+        #expect(after(page([[300, 100, 600, 400]])))  // something opened over it
+        #expect(after(page([button], display: 2)))  // another screen: the pictures cannot be compared
+        #expect(!after(page([button])))  // it changed and is back
+        #expect(!after(page([button, [100, 500, 600, 150]])))  // only another part of the page changed
+    }
+
+    @Test func aPlaceThatKeepsMovingIsDroppedOnce() {
+        var h = FrameHistory(staleMs: 1500)
+        func film(_ seq: UInt32) { h.record(seq: seq, ts: Double(seq), changedRect: nil, samples: page(seq % 2 == 0 ? [[400, 200, 400, 300]] : [])) }
+        func drops(_ seq: UInt32, now: Double, _ x: Int, _ y: Int) -> Bool { h.drops(seq: seq, now: now, point: (x, y)) }
+        film(1); film(2)
+        #expect(drops(1, now: 4, 600, 350))
+        #expect(drops(1, now: 4, 600, 350))  // the same old picture
+        film(3); film(4)
+        #expect(!drops(3, now: 8, 604, 346))  // looked again, chose it again
+        #expect(drops(3, now: 8, 604, 346))  // that was for one click
+        #expect(drops(3, now: 8, 500, 250))  // another place
+    }
 }

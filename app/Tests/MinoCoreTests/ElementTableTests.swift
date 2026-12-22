@@ -51,6 +51,13 @@ import Testing
         #expect(ElementCheck.changed(then, snap(name: "Delete")) == "label changed")
         #expect(ElementCheck.changed(then, snap(f: [10, 60, 60, 24])) == "frame changed")
         #expect(ElementCheck.changed(then, snap(pid: 7)) == "element in another process")
+        // The only one of its name may shift a little: an error line above it.
+        var alone = then
+        alone.alone = true
+        #expect(ElementCheck.changed(alone, snap(f: [12, 60, 64, 24])) == nil)
+        #expect(ElementCheck.changed(alone, snap(f: [10, 20 + 61, 60, 24])) == "frame changed")
+        #expect(ElementCheck.changed(alone, snap(f: [10, 20, 60, 60])) == "frame changed")
+        #expect(ElementCheck.changed(alone, snap(name: "Delete", f: [10, 20, 60, 24])) == "label changed")
     }
 
     func entry(_ role: String, _ x: Int, _ y: Int, actionable: Bool, enabled: Bool = true, ref: Int) -> ElementEntry<Int> {
@@ -74,6 +81,17 @@ import Testing
         #expect(few.map(\.ref) == [5, 3] && cut2)
         #expect(ElementOrdering.sameTable(all, ElementOrdering.numbered(items).0))
         #expect(!ElementOrdering.sameTable(all, few))
+    }
+
+    /// A web table hands out its cells by row, by column and by header.
+    @Test func aControlFoundTwiceIsListedOnce() {
+        let star = entry("AXButton", 50, 20, actionable: true, ref: 1)
+        var other = star
+        other.info.y = 60  // the same button in another row
+        let (out, cut) = ElementOrdering.numbered([star, star, other, star, entry("AXStaticText", 50, 20, actionable: false, ref: 1)], limit: 3)
+        #expect(out.map(\.info.y) == [20, 60, 20] && out.map(\.info.n) == [1, 2, 3] && !cut)
+        #expect(!out[0].snapshot.alone)  // two rows have it
+        #expect(ElementOrdering.numbered([star, star]).0.map(\.snapshot.alone) == [true])
     }
 
     @Test func storeKeepsTheLastTables() {

@@ -18,6 +18,18 @@ def fit_size(width: int, height: int, max_edge: int) -> tuple[int, int]:
     return max(1, round(width * s)), max(1, round(height * s))
 
 
+def fit_jpeg(jpeg: bytes, width: int, height: int, max_edge: int) -> tuple[bytes, int, int]:
+    """A JPEG whose long edge is at most `max_edge`, with its size. The same
+    bytes when it already fits."""
+    w, h = fit_size(width, height, max_edge)
+    if (w, h) == (width, height):
+        return jpeg, width, height
+    buf = io.BytesIO()
+    with Image.open(io.BytesIO(jpeg)) as im:
+        im.convert("RGB").resize((w, h), Image.Resampling.LANCZOS).save(buf, "JPEG", quality=80)
+    return buf.getvalue(), w, h
+
+
 def downscale(img: Image.Image, max_edge: int) -> Image.Image:
     size = fit_size(img.width, img.height, max_edge)
     if size == img.size:

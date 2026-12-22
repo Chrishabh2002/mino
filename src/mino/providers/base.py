@@ -80,6 +80,8 @@ class ProviderError(RuntimeError):
 BLIP_STATUS = frozenset({429, 500, 502, 503, 504})
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
+# A busy spell lasts longer than a second: one retry lost whole tasks to it.
+BLIP_TRIES = 3
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
 
 
@@ -119,15 +121,26 @@ def _network(e: BaseException) -> bool:
     return isinstance(e, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError))
 
 
-def blip_delay(exc: BaseException) -> float | None:
-    """Seconds to wait before planning the turn once more, or None when the
-    failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
+def _timed_out(exc: BaseException) -> bool:
+    """Every try of these takes the whole time limit again: one more, not three."""
+    import httpx
+
+    return any(isinstance(e, httpx.ReadTimeout) for e in _chain(exc))
+
+
+def blip_delay(exc: BaseException, tried: int = 0) -> float | None:
+    """Seconds to wait before planning the turn again (longer each time:
+    `tried` retries came before), or None when the failure is not a blip or
+    was tried often enough. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
+    if tried >= (1 if _timed_out(exc) else BLIP_TRIES):
+        return None
+    own = min(BLIP_MAX_WAIT_S, BLIP_WAIT_S * 2**tried)
     for e in _chain(exc):
         if _status(e) in BLIP_STATUS:
             wait = getattr(e, "retry_after", None)
-            return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
+            return min(BLIP_MAX_WAIT_S, wait) if wait is not None else own
         if _network(e):
-            return BLIP_WAIT_S
+            return own
     return None
 
 
@@ -144,6 +157,23 @@ def next_step(exc: BaseException) -> str | None:
         if _network(e):
             return "Check your connection or proxy, then try again."
     return None
+
+
+# How much a model may think before it answers one screen step. A provider is
+# made at its fastest setting, which is what transcription and target lookups
+# want. The planner asks for "step" (the least thinking that still plans) and,
+# after something went wrong, for "hard".
+EFFORTS = ("step", "hard")
+
+
+def think(provider: object, effort: str) -> None:
+    """Set how much `provider` thinks from its next request on. A provider
+    without the setting keeps its own (`think` is optional)."""
+    if effort not in EFFORTS:
+        raise ValueError(f"unknown effort {effort!r}")
+    fn = getattr(provider, "think", None)
+    if callable(fn):
+        fn(effort)
 
 
 def unreadable_reply(exc: BaseException) -> bool:
@@ -170,6 +200,7 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    thought_tokens: int | None = None  # spent before the reply, when the server says
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False

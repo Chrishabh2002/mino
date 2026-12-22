@@ -31,6 +31,7 @@ import MinoCore
         var log: [String] = []
         var clock = 0.0
         var tick = 0.0  // added to the clock on each read of it
+        var owner: ((Int, () -> SecureFieldMask.FocusedField) -> SecureFieldMask.FocusedField)?
 
         var ops: SecureFieldMask.AXOps<Int> {
             SecureFieldMask.AXOps<Int>(
@@ -52,7 +53,8 @@ import MinoCore
                 emptyPage: { self.log.append("emptyPage \($0)") },
                 children: { self.log.append("children \($0)"); return self.kids[$0] ?? .value([]) },
                 search: { self.log.append("search \($0)"); return self.search[$0] ?? .absent },
-                now: { self.clock += self.tick; return self.clock })
+                now: { self.clock += self.tick; return self.clock },
+                onOwner: { app, read in self.owner?(app, read) ?? read() })
         }
 
         func field(_ id: Int, secure: Bool, at f: CGRect = CGRect(x: 5, y: 6, width: 70, height: 20)) {
@@ -63,6 +65,43 @@ import MinoCore
     }
 
     static let box = CGRect(x: 5, y: 6, width: 70, height: 20)
+
+    // MARK: Our own windows
+
+    /// Everything read of an app goes through `onOwner`: that is where our own
+    /// app's reads move to main.
+    @Test func everyReadOfAnAppGoesThroughItsOwner() {
+        for scope in [SecureFieldMask.Scope.screen(front: 42), .app(1)] {
+            let t = Tree()
+            t.focused[1] = .value(7)
+            t.field(7, secure: true)
+            var asked: [Int] = []
+            t.owner = { app, read in
+                asked.append(app)
+                #expect(!t.log.contains { $0.hasPrefix("focused ") || $0.hasPrefix("timeout") })
+                return read()
+            }
+            #expect(SecureFieldMask.focusedField(scope, t.ops) == .secure(Self.box))
+            #expect(asked == [1] && t.log.contains("focused 1"))
+            t.owner = { _, _ in .unknown }  // the owner's word is final
+            #expect(SecureFieldMask.focusedField(scope, t.ops) == .unknown)
+        }
+    }
+
+    /// Accessibility runs our own windows' code on the thread that asks.
+    /// SwiftUI walked from the probe's queue crashed the app.
+    @Test func ourOwnAppIsReadOnMainAndOthersWhereAsked() async {
+        let (ours, others, onMain) = await Task.detached { () -> (Bool, Bool, Bool) in
+            var main = false, elsewhere = true
+            let own = SecureFieldMask.liveAX.onOwner(AXUIElementCreateApplication(getpid())) { main = Thread.isMainThread; return .noBounds }
+            _ = SecureFieldMask.liveAX.onOwner(AXUIElementCreateApplication(1)) { elsewhere = Thread.isMainThread; return .none }
+            return (own == .noBounds, elsewhere, main)
+        }.value
+        #expect(ours && onMain && !others)
+        await MainActor.run {  // asked on main: no wait for itself
+            #expect(SecureFieldMask.liveAX.onOwner(AXUIElementCreateApplication(getpid())) { .noBounds } == .noBounds)
+        }
+    }
 
     // MARK: F11
 

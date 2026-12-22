@@ -57,11 +57,30 @@ public final class BuddyModel: ObservableObject {
         public var summary: String
         public var total: Double
         public var start: Double
+        /// The step in plain words ("Should I close this tab?"). nil, from an
+        /// older brain: `summary` is all there is.
+        public var question: ConfirmRequest.Question?
+        public var phase = AskPhase.buttons
+        /// What Mino heard when it was neither yes nor no.
+        public var heard: String?
+        /// Paused or not, it ends after this long: the brain stops waiting too.
+        public var limit = Double.infinity
+        public var hovering = false
         public var pausedFor: Double = 0
-        public var hoverStart: Double?
+        public var pausedSince: Double?
         public func remaining(at time: Double) -> Double {
-            let paused = pausedFor + (hoverStart.map { time - $0 } ?? 0)
-            return max(0, total - (time - start - paused))
+            let paused = pausedFor + (pausedSince.map { time - $0 } ?? 0)
+            return max(0, min(total - (time - start - paused), start + limit - time))
+        }
+        /// The clock stands still under the pointer, and while Mino speaks or
+        /// works out the answer.
+        mutating func settleClock(at t: Double) {
+            let hold = hovering || phase.holdsClock
+            if hold, pausedSince == nil { pausedSince = t }
+            if !hold, let since = pausedSince {
+                pausedFor += t - since
+                pausedSince = nil
+            }
         }
     }
 
@@ -138,6 +157,7 @@ public final class BuddyModel: ObservableObject {
     public func set(state s: BuddyState, text: String? = nil) {
         let changed = s != state
         state = s
+        if !onTask { acted = false }
         labelText = text ?? s.word
         if changed {
             lastStateChange = Self.now
@@ -165,6 +185,7 @@ public final class BuddyModel: ObservableObject {
     public enum ConfirmSource: String, Sendable {
         case click, key
         case accessibility = "accessibility action"
+        case words = "spoken or typed answer"  // read by the brain (confirm.heard)
         case program  // Mino itself: a time-out, a state change, a demo
     }
 
@@ -192,10 +213,21 @@ public final class BuddyModel: ObservableObject {
         return injected
     }
 
-    public func requestConfirm(id: String, summary: String, countdown: Double) {
-        confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
+    public func requestConfirm(id: String, summary: String, countdown: Double, question: ConfirmRequest.Question? = nil,
+                               limit: Double = .infinity) {
+        confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock(), question: question,
+                          limit: max(1, limit))
         set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce("Mino wants to \(summary.lowercased()) in \(Int(countdown)) seconds", high: true)
+        Announcer.shared.announce("\(question?.text ?? "Mino wants to \(summary.lowercased())."). \(Int(countdown)) seconds to answer", high: true)
+    }
+
+    /// Where asking out loud is (SpokenAsk).
+    public func setAsk(_ phase: AskPhase, heard: String? = nil) {
+        guard var c = confirm else { return }
+        c.phase = phase
+        c.heard = heard
+        c.settleClock(at: clock())
+        confirm = c
     }
 
     /// A "no" always counts. A "yes" counts only from the user: never in the
@@ -203,7 +235,9 @@ public final class BuddyModel: ObservableObject {
     public func answerConfirm(_ approved: Bool, source: ConfirmSource = .program) {
         guard let c = confirm else { return }
         if approved {
-            if let why = Self.approvalRefusal(sinceShown: clock() - c.start, injected: injectedReason()) {
+            // Words carry no input event to check; the rest of the rule holds.
+            let injected = source == .words ? nil : injectedReason()
+            if let why = Self.approvalRefusal(sinceShown: clock() - c.start, injected: injected) {
                 onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
                 return
             }
@@ -217,9 +251,8 @@ public final class BuddyModel: ObservableObject {
 
     public func hoverConfirm(_ inside: Bool) {
         guard var c = confirm else { return }
-        let t = Self.now
-        if inside, c.hoverStart == nil { c.hoverStart = t }
-        if !inside, let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }
+        c.hovering = inside
+        c.settleClock(at: clock())
         confirm = c
     }
 
@@ -285,12 +318,20 @@ public final class BuddyModel: ObservableObject {
         flightRipples = false
     }
 
+    /// Fly to where a step without a click happens (a key, typed text, an app
+    /// that opens): no ripple when it lands.
+    public func visit(_ target: CGPoint) {
+        fly(to: target)
+        flightRipples = false
+    }
+
     /// Fly the tip to a global point; `then` runs 50 ms after landing (the click).
     public func fly(to target: CGPoint, then: (() -> Void)? = nil) {
         let t = Self.now
         holdUntil = nil
         previewing = false
         flightRipples = true
+        if onTask { acted = true }
         if Theme.Motion.reduce {
             pose.tip = target
             flight = nil
@@ -316,6 +357,19 @@ public final class BuddyModel: ObservableObject {
     }
 
     var tracePath: (points: [CGPoint], start: Double, duration: Double)?
+
+    /// A task is going on: Mino thinks, acts or asks.
+    public var onTask: Bool { state == .thinking || state == .working || state == .waiting }
+    /// This task already took the companion somewhere. Between two steps it
+    /// waits there instead of running back to the pointer each time.
+    private(set) var acted = false
+    var parked: Bool { state == .working || state == .waiting || (state == .thinking && acted) }
+
+    /// What the running step does ("Pressing ⌘T"), on the pill.
+    public func doing(_ text: String) {
+        guard state == .working, !text.isEmpty else { return }
+        labelText = CompanionNotice.fit(text)
+    }
 
     /// Async variant for the executor: returns once the Drop has landed.
     public func flyAndLand(to target: CGPoint) async {
@@ -369,7 +423,7 @@ public final class BuddyModel: ObservableObject {
                 p.scale = 1
                 if flightRipples { clickRipple(at: f.end) }
             }
-        } else if followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
+        } else if followPointer && !parked && !(holdUntil.map { t < $0 } ?? false) {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
             let k = 120.0, damp = 2 * sqrt(k) * 0.72
@@ -399,7 +453,10 @@ public final class BuddyModel: ObservableObject {
         }
         if let r = stateReset, t > r { stateReset = nil; set(state: .idle, text: "") }
         if let b = bubble, b.expired(at: t) { bubble = nil }
-        if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
+        if let c = confirm, c.remaining(at: t) <= 0 {  // time-out means no
+            answerConfirm(false)
+            say(AskWords.timedOut(lang: c.question?.lang ?? "en"))
+        }
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }

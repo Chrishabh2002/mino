@@ -178,9 +178,12 @@ def check_base_url(vendor: str, url: str) -> None:
 
 # Turn limits when the user has not set max_turns. Drive tasks often need
 # more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing.
-# The repeat detector and Esc twice still stop a run that goes nowhere.
-DEFAULT_MAX_TURNS = 6
-DRIVE_MAX_TURNS = 10
+# Looking again after each step, and fixing one that went wrong, takes turns
+# too, and so does work over several pages (2026-12: three tabs read, copied and
+# closed stopped at 20). The repeat detector and Esc twice still stop a run that
+# goes nowhere.
+DEFAULT_MAX_TURNS = 12
+DRIVE_MAX_TURNS = 30
 
 
 @dataclass
@@ -204,8 +207,8 @@ class Config:
     # run), DEFAULT_MAX_TURNS otherwise. Any other value, from the config
     # file, MINO_MAX_TURNS or --max-turns, is used in every mode.
     max_turns: int = 0
-    max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_seconds: float = 240.0
+    max_tokens: int = 800  # one reply: the note on the screen and the commands
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000

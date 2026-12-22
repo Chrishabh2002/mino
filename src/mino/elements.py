@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import time
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -96,6 +96,9 @@ class ElementTable:
     height: int
     elements: dict[int, dict]
     truncated: bool = False
+    # The client read every control of the app and none takes a password.
+    # Password fields are never listed, so nothing else here can tell.
+    no_password: bool = False
     t: float = field(default_factory=time.monotonic)
 
     def get(self, n: int) -> dict | None:
@@ -114,6 +117,7 @@ class ElementTable:
         writes (pixels or the 0-1000 grid), so it can match ids to the image.
         """
         out = []
+        tabs = open_tabs(self.elements.values())
         for n, el in list(self.elements.items())[:limit]:
             cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
             if space == "norm1000":
@@ -122,6 +126,8 @@ class ElementTable:
             line = f"#{n} {element_role(el)}"
             if name:
                 line += " " + quote(name[:PROMPT_VALUE_CHARS])
+            if tab := tab_of(el, tabs):
+                line += f" of tab {quote(tab[:PROMPT_VALUE_CHARS])}"
             value = el.get("value")
             if value and value != name:
                 line += " = " + quote(value[:PROMPT_VALUE_CHARS])
@@ -144,6 +150,24 @@ class ElementTable:
                 s += f" = {quote(value[:PROMPT_VALUE_CHARS])}"
             parts.append(s)
         return "; ".join(parts)
+
+
+def open_tabs(elements: Iterable[dict]) -> list[dict]:
+    """The named tabs of a window. macOS lists them as radio buttons; a real
+    radio button has no control inside it, so none is taken for a tab."""
+    return [el for el in elements if element_role(el) in ("radiobutton", "tab") and element_name(el)]
+
+
+def tab_of(el: dict, tabs: Iterable[dict]) -> str:
+    """The name of the tab a button lies in, or "". A browser calls the close
+    button of every tab "Close": the wrong one closes the wrong page."""
+    if element_role(el) != "button":
+        return ""
+    cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
+    for tab in tabs:
+        if tab["x"] <= cx < tab["x"] + tab["w"] and tab["y"] <= cy < tab["y"] + tab["h"]:
+            return element_name(tab)
+    return ""
 
 
 def parse_table(data: dict) -> ElementTable:
@@ -188,7 +212,15 @@ def parse_table(data: dict) -> ElementTable:
         if len(out) >= MAX_ELEMENTS:
             break
     capped = len(out) >= MAX_ELEMENTS and len(els) > len(out)
-    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped)
+    return ElementTable(
+        table,
+        seq,
+        w,
+        h,
+        out,
+        truncated=data.get("truncated") is True or capped,
+        no_password=data.get("no_password") is True,
+    )
 
 
 class ElementStore:
@@ -223,6 +255,7 @@ class ElementStore:
                 and frame == [t.width, t.height]
             ):
                 t.frame_seq = max(t.frame_seq, seq)
+                t.no_password = data.get("no_password") is True
                 self.received += 1
                 self._changed.set()
             return

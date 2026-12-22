@@ -920,7 +920,8 @@ import Testing
         let start = m.confirm!.start
         #expect(abs(m.confirm!.remaining(at: start + 1) - 2) < 0.01)
         var c = m.confirm!
-        c.hoverStart = start + 1
+        c.hovering = true
+        c.settleClock(at: start + 1)
         #expect(abs(c.remaining(at: start + 2.5) - 2) < 0.01)  // paused while hovered
         m.advance(pointer: .zero, now: start + 3.5)
         #expect(answer == false)  // time-out means no

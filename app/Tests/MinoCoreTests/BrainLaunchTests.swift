@@ -25,6 +25,17 @@ import Testing
         #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: "openai:x").contains("OPENROUTER_API_KEY"))
     }
 
+    /// The user chose Deny in the macOS window: the key is saved, but the app
+    /// did not get it. That is not the same as no key.
+    @Test func aSavedKeyThatWasNotReadIsMarkedRefused() {
+        let accounts = ["GEMINI_API_KEY", "OPENAI_API_KEY"]
+        #expect(BrainLaunch.markRefused([:], accounts: accounts, saved: ["GEMINI_API_KEY"]) == ["GEMINI_API_KEY": ""])
+        #expect(BrainLaunch.markRefused(["GEMINI_API_KEY": Self.fake], accounts: accounts, saved: accounts)
+            == ["GEMINI_API_KEY": Self.fake, "OPENAI_API_KEY": ""])
+        // Saved, but not one this start asked for: not refused.
+        #expect(BrainLaunch.markRefused([:], accounts: accounts, saved: ["DEEPSEEK_API_KEY"]).isEmpty)
+    }
+
     @Test func childEnvironmentCarriesKeychainKeysAndStripsInheritedOnes() {
         // public #1220 (with #1250): only keys saved in the app reach its brain.
         let base = ["PATH": "/usr/bin", "OPENAI_API_KEY": "inherited", "openai_api_key": "lower",
@@ -40,6 +51,8 @@ import Testing
         #expect(env["MINO_APP_KEYS"] == "OPENROUTER_API_KEY")
         #expect(env["MINO_EXIT_WITH_APP"] == "1" && env["PYTHONUNBUFFERED"] == "1" && env["PATH"] == "/usr/bin")
         #expect(BrainLaunch.childEnvironment(base: [:], keys: [:])["MINO_APP_KEYS"] == "")
+        #expect(env["MINO_APP_KEYS_REFUSED"] == "OPENAI_API_KEY")
+        #expect(BrainLaunch.childEnvironment(base: ["MINO_APP_KEYS_REFUSED": "X"], keys: [:])["MINO_APP_KEYS_REFUSED"] == "")
         // Every Keychain account is a key name that is stripped when inherited.
         #expect(BrainLaunch.keyAccounts.allSatisfy { BrainLaunch.isInheritedAPIKeyEnv($0) })
     }
@@ -200,6 +213,15 @@ import Testing
         let old = try JSONDecoder().decode(SessionCreated.self, from: Data(#"{"session":"s","brain":"b"}"#.utf8))
         #expect(old.voice_local == nil && !BrainLaunch.Voice.staysLocal(brainReported: old.voice_local))
 
+    }
+
+    @Test func sessionCreatedCarriesTheFrameSizeThePlannerWants() throws {
+        let sharp = try JSONDecoder().decode(
+            SessionCreated.self, from: Data(#"{"session":"s","brain":"b","frame_max_edge":1920}"#.utf8))
+        #expect(sharp.frame_max_edge == 1920)
+        // Older brains, and models that take the usual size, leave it out.
+        let usual = try JSONDecoder().decode(SessionCreated.self, from: Data(#"{"session":"s","brain":"b"}"#.utf8))
+        #expect(usual.frame_max_edge == nil)
     }
 
     @Test func passesTheSpeechToTextChoice() throws {

@@ -10,6 +10,9 @@ resumption (past the 10-minute socket cap and the 120 s idle close).
 from __future__ import annotations
 
 import base64
+import re
+import sys
+from dataclasses import replace
 from typing import Any, AsyncIterator, Sequence
 
 from ..providers.gemini_live import (
@@ -20,6 +23,20 @@ from ..providers.gemini_live import (
 )
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
+
+
+# How closely the model looks at each picture of the screen. At "low" and
+# "medium" a frame is 70 tokens, at "high" 280 (Google's media resolution table
+# for Gemini 3 and 4): "high" is for reading text and small details in video,
+# and a screen is little else. "low" is what Mino sent for a long time, and the
+# model could not tell the buttons apart.
+SHARP = "MEDIA_RESOLUTION_HIGH"
+# gemini-live-1 answers without thinking unless it is asked to. A little makes
+# it look before it acts. Not on gemini-4-live: its tools work in another way then.
+THINKING = {"gemini-live-1": "LOW"}
+# The server closes the socket with 1007 when it does not take a setting.
+_REFUSED = re.compile(r"code=1007\b|INVALID_ARGUMENT", re.I)
+_NOT_A_SETTING = re.compile(r"api.?key|quota|billing|permission", re.I)
 
 
 def usage_from(meta: dict[str, Any]) -> Usage:
@@ -64,8 +81,8 @@ class GeminiLiveBackend:
         base_url: str = DEFAULT_BASE_URL,
         silence_ms: int | None = 300,
         proactive_video: bool = False,
-        thinking_level: str | None = None,
-        media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
+        thinking_level: str | None = "auto",
+        media_resolution: str | None = SHARP,
     ):
         if not api_key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
@@ -73,6 +90,8 @@ class GeminiLiveBackend:
         self.name = f"gemini-live:{self.model}"
         self._key = api_key
         self.base_url = base_url
+        if thinking_level == "auto":
+            thinking_level = THINKING.get(self.model)
         self.config = LiveSessionConfig(
             input_audio_transcription=True,
             silence_duration_ms=silence_ms,
@@ -85,15 +104,35 @@ class GeminiLiveBackend:
         self.frames_sent = 0
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
-        self.session = GeminiLiveSession(
-            model=self.model,
-            api_key=self._key,
-            base_url=self.base_url,
-            config=self.config,
-            system_instruction=system,
-            tools=tools,
-        )
-        await self.session.connect()
+        while True:
+            self.session = GeminiLiveSession(
+                model=self.model,
+                api_key=self._key,
+                base_url=self.base_url,
+                config=self.config,
+                system_instruction=system,
+                tools=tools,
+            )
+            try:
+                return await self.session.connect()
+            except ProviderError as exc:
+                if not self._ask_for_less(str(exc)):
+                    raise
+
+    def _ask_for_less(self, why: str) -> bool:
+        """A model that refuses a setting is asked again without it: Live with
+        softer pictures beats no Live. False when that would not help."""
+        if not _REFUSED.search(why) or _NOT_A_SETTING.search(why):
+            return False
+        cfg = self.config
+        if cfg.thinking_level and not (cfg.media_resolution and re.search(r"media", why, re.I)):
+            self.config, what = replace(cfg, thinking_level=None), "thinking first"
+        elif cfg.media_resolution:
+            self.config, what = replace(cfg, media_resolution=None), "sharp pictures"
+        else:
+            return False
+        print(f"Live: {self.model} does not take {what}; going on without", file=sys.stderr, flush=True)
+        return True
 
     @property
     def reconnects(self) -> int:

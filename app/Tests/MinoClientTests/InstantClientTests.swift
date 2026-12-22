@@ -138,8 +138,8 @@ import Testing
         #expect(one.execute(.click(x: 50, y: 95, button: .left, count: 1), mapping: m).error == "no_target_app")
     }
 
-    static func row(_ pid: Int32, layer: Int = 0, _ r: CGRect, alpha: Double = 1) -> [String: Any] {
-        [kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowLayer as String: NSNumber(value: layer),
+    static func row(_ pid: Int32, layer: Int = 0, _ r: CGRect, alpha: Double = 1, number: Int = 1) -> [String: Any] {
+        [kCGWindowNumber as String: NSNumber(value: number), kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowLayer as String: NSNumber(value: layer),
          kCGWindowAlpha as String: NSNumber(value: alpha),
          kCGWindowBounds as String: ["X": r.minX, "Y": r.minY, "Width": r.width, "Height": r.height]]
     }
@@ -156,25 +156,80 @@ import Testing
         #expect(top(450, 100, front: 20) == 20)
         #expect(top(900, 790) == nil)
         #expect(Apps.topWindow(rows, at: CGPoint(x: 100, y: 100), front: 10, excluding: [10])?.pid == 20)
+        // Chrome's suggestions hang over the other app; its overlay over the whole screen does not count.
+        let high = [Self.row(10, layer: 999, screen), Self.row(10, layer: 999, CGRect(x: 600, y: 100, width: 200, height: 130), number: 5)] + rows
+        #expect(Apps.topWindow(high, at: CGPoint(x: 700, y: 150), front: 10)?.pid == 10)
+        #expect(Apps.topWindow(high, at: CGPoint(x: 700, y: 150), front: 10, lists: false)?.pid == 20)
+        #expect(Apps.topWindow(high, at: CGPoint(x: 900, y: 150), front: 10)?.pid == 20)
+        #expect(Apps.lists(high) == [5] && Apps.lists(high, of: 20) == [] && Apps.lists(rows) == [])
+        #expect(Apps.lists(high, of: 10, at: CGPoint(x: 700, y: 150)) == [5] && Apps.lists(high, of: 10, at: CGPoint(x: 100, y: 100)) == [])
+    }
+
+    /// The browser's list of suggestions hangs below a field, over the button
+    /// under it: a click there picked a suggestion and filled other fields.
+    @Test func aListOfSuggestionsOverAButtonIsSeen() {
+        let page = CGRect(x: 0, y: 30, width: 1000, height: 700)
+        let list = CGRect(x: 100, y: 300, width: 250, height: 120)
+        func covered(_ y: Double, layer: Int, home: CGRect? = page, rows extra: [[String: Any]] = []) -> Bool {
+            Apps.popupCovers(extra + [Self.row(10, layer: layer, list), Self.row(10, page)], of: 10, at: CGPoint(x: 200, y: y)) { home }
+        }
+        for layer in [0, 3, 101, 999] { #expect(covered(350, layer: layer)) }  // Chrome: 999
+        #expect(!covered(500, layer: 101))  // the button below the list
+        #expect(!covered(350, layer: 101, home: list))  // a line of the list itself
+        #expect(!covered(350, layer: 101, home: nil))  // the app does not say
+        #expect(!covered(350, layer: 0, rows: [Self.row(20, page)]))  // another app's window: refused elsewhere
+        // A second full window in front is not a list; `covered_element` handles that.
+        let rows = [Self.row(10, CGRect(x: 40, y: 60, width: 1000, height: 700)), Self.row(10, page)]
+        #expect(!Apps.popupCovers(rows, of: 10, at: CGPoint(x: 200, y: 350)) { page })
     }
 
     /// Whole screen shared: only controls someone can see are listed.
     @Test func elementsBehindAnotherWindowAreNotListed() {
-        func entry(_ name: String, _ x: Double, _ y: Double, layer: String? = nil) -> ElementEntry<CGRect?> {
-            let info = AXElementInfo(role: "AXButton", title: name, x: Int(x), y: Int(y), w: 20, h: 20, layer: layer)
-            let snap = ElementSnapshot(role: "AXButton", name: name, frame: [x, y, 20, 20], enabled: true, pid: 10)
-            return ElementEntry(info: info, actionable: true, snapshot: snap, ref: nil)
-        }
         let a = CGRect(x: 0, y: 0, width: 400, height: 400), b = CGRect(x: 200, y: 0, width: 600, height: 400)
         let other = CGRect(x: 0, y: 300, width: 800, height: 100)
-        let rows = [Self.row(20, other), Self.row(10, a), Self.row(10, b)]
-        var front = entry("Front", 250, 50), behind = entry("Behind", 250, 90), beside = entry("Beside", 700, 50)
-        front.ref = a
-        behind.ref = b  // in the app's other window, under its front one
-        beside.ref = b
-        let covered = entry("Covered", 250, 340), menu = entry("Menu item", 250, 120, layer: "menu")
-        let seen = ElementReader.visible([front, behind, beside, covered, menu], pid: 10, rows: rows) { $0 }
-        #expect(seen.compactMap(\.info.title) == ["Front", "Beside", "Menu item"])
+        let sight = WindowSight(pid: 10, rows: [Self.row(20, other), Self.row(10, a), Self.row(10, b)])
+        func shows(_ x: Double, _ y: Double, _ window: CGRect?, layer: String? = nil) -> Bool {
+            sight.shows(CGPoint(x: x, y: y), layer: layer, window: window)
+        }
+        #expect(shows(260, 60, a))
+        #expect(!shows(260, 100, b))  // in the app's other window, under its front one
+        #expect(shows(710, 60, b))
+        #expect(!shows(260, 350, a))  // under the other app's window
+        #expect(shows(260, 130, nil, layer: "menu"))
+        #expect(!sight.shows(nil, layer: nil, window: a))
+    }
+
+    /// Windows nobody can see are not even read: a browser with many windows
+    /// open made the list come too late, and the model aimed by eye.
+    @Test func windowsThatDoNotShowAreNotRead() {
+        let front = CGRect(x: 100, y: 0, width: 800, height: 600), beside = CGRect(x: 150, y: 20, width: 800, height: 600)
+        let small = CGRect(x: 200, y: 100, width: 300, height: 200), away = CGRect(x: 0, y: 0, width: 500, height: 500)
+        let rows = [Self.row(30, layer: 24, CGRect(x: 0, y: 0, width: 2000, height: 20)), Self.row(10, front), Self.row(10, small),
+                    Self.row(10, front), Self.row(10, beside)]
+        let sight = WindowSight(pid: 10, rows: rows)
+        // Two windows exactly on each other: only the front one shows. The
+        // one that is in no row is in another Space or in the Dock.
+        #expect(sight.showing([front, small, front, beside, away]) == [true, false, false, true, false])
+        // Two other windows can cover one together.
+        let left = CGRect(x: 0, y: 0, width: 500, height: 700), right = CGRect(x: 450, y: 0, width: 600, height: 700)
+        #expect(WindowSight(pid: 10, rows: [Self.row(20, left), Self.row(30, right), Self.row(10, front)]).showing([front]) == [false])
+        #expect(WindowSight(pid: 10, rows: [Self.row(20, left), Self.row(10, front)]).showing([front]) == [true])
+        // One window on the screen, another in the Dock or in another Space:
+        // that one's links were listed as if they were there to click.
+        #expect(WindowSight(pid: 10, rows: [Self.row(10, front)]).showing([front, away]) == [true, false])
+        #expect(WindowSight(pid: 10, rows: [Self.row(10, front)]).showing([away, front]) == [false, true])
+        // An app that gives other sizes to Accessibility is read as before.
+        #expect(WindowSight(pid: 10, rows: [Self.row(10, front)]).showing([away]) == [true])
+        #expect(WindowSight(pid: 10, rows: [Self.row(10, front)]).showing([away, small]) == [true, false])
+    }
+
+    /// While the user types into Mino's box, Mino is in front; the list is
+    /// that of the app under it.
+    @Test func theAppUnderMinosBoxIsTheFrontOrdinaryWindow() {
+        let w = CGRect(x: 0, y: 0, width: 900, height: 700)
+        #expect(AXSearch.under(5, [Self.row(5, w), Self.row(30, layer: 25, w), Self.row(20, CGRect(x: 0, y: 0, width: 40, height: 40)),
+                                   Self.row(10, w), Self.row(11, w)]) == 10)
+        #expect(AXSearch.under(5, [Self.row(5, w)]) == nil)
     }
 
     /// What the client tells the brain, and what it needs back before it

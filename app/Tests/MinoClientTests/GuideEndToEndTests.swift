@@ -105,10 +105,10 @@ import UniformTypeIdentifiers
                                      heightPt: window.height, scale: 2)
         let mapping = Mapping(shotW: Int(window.width * 2), shotH: Int(window.height * 2), display: region)
         // A just-launched app builds its accessibility tree a moment after its window.
-        var (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+        var (entries, truncated, _) = ElementReader.table(of: app, mapping: mapping)
         for _ in 0..<50 where !entries.contains(where: { $0.info.id == "search-field" }) {
             try await Task.sleep(nanoseconds: 100_000_000)
-            (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            (entries, truncated, _) = ElementReader.table(of: app, mapping: mapping)
         }
         let field = try #require(entries.first { $0.info.id == "search-field" }, "FixtureApp's element table: \(entries.map(\.info))")
         let valueBefore = field.ref.value ?? ""

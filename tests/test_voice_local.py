@@ -199,9 +199,9 @@ def test_language_codes_normalize_and_reject_junk():
 
 def test_planner_prompt_names_the_language_and_keeps_commands_english():
     plain = system_prompt()
-    assert "any language" in plain and "Language: the user speaks" not in plain
+    assert "any language" in plain and "Language: the user" not in plain
     es = system_prompt(language="es")
-    assert "the user speaks Spanish" in es and "Command words stay in English" in es
+    assert "the user mostly speaks Spanish" in es and "Command words stay in English" in es
     assert system_prompt(language="ja").count("Japanese") >= 2
 
 
@@ -412,7 +412,7 @@ def test_gemini_transcription_names_the_language_in_its_prompt():
     from mino.audio.stt import GeminiTranscription
 
     es = make_stt("gemini:gemini-3.5-flash-lite", Config(stt_language="es"))
-    assert isinstance(es, GeminiTranscription) and es.prompt.startswith("The speaker uses Spanish.")
+    assert isinstance(es, GeminiTranscription) and es.prompt.startswith("The speaker mostly uses Spanish and may")
     assert make_stt("gemini:x", Config()).prompt == GeminiTranscription._PROMPT
 
 
@@ -620,7 +620,7 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
     cmds = [c for e in events if e["type"] == "computer.commands" for c in e["data"]["cmds"]]
     assert [c["line"] for c in cmds][:1] == ["press cmd+t"] and all(c["mode"] == "dry-run" for c in cmds)
     prompt = planner.calls[0]["messages"][0].content
-    assert "the user speaks Spanish" in prompt
+    assert "the user mostly speaks Spanish" in prompt
     assert planner.calls[0]["messages"][1].content.startswith(f"Task: {SPANISH}")
     assert offline == []
 

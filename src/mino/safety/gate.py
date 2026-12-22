@@ -46,7 +46,9 @@ says so) or runs a line in a terminal, on a button with a risky name, and
 wherever the risk score is high. `auto_send=True` (only with auto_return) also
 lets messages go out: Send, Reply and Post buttons, send shortcuts and Return
 in a message box; a line about money still asks, and so do submit, publish,
-delete, buy, pay, passwords, quitting and closing. Deny rules always apply.
+delete, buy, pay, passwords, quitting and closing. With auto_return the one
+browser tab or window the user's own request asks to close ("close the current
+tab") closes without asking again. Deny rules always apply.
 
 `confirmations=False` (the user turned confirmations off) turns every
 `confirm` into `allow`, except quit and close shortcuts (CLOSE_COMBOS),
@@ -85,7 +87,7 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, SIGN_IN, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -1647,6 +1649,11 @@ SECRET_LIKE = re.compile(
 CARET_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "field"}
 
 
+def _named_sign_in(el: dict) -> bool:
+    names = element_names(el)
+    return bool(names) and all(SIGN_IN.fullmatch(n.replace("_", " ")) for n in names)
+
+
 def opened_name(text: str) -> str:
     """What an `open` line opened: the app or folder as named, or the host
     of an address (a search for "slack" opened on a video site is not Slack)."""
@@ -1920,6 +1927,9 @@ class Verdict:
     # before it is sent (the front app may have changed since).
     passes: frozenset[str] = frozenset()
     recheck: Callable[[], str] | None = field(default=None, compare=False, repr=False)
+    # With "confirm": the element the line lands on (`button "Buy now"`), when
+    # it is known. App text: only for the question put to the user (ask.py).
+    about: str = field(default="", compare=False)
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1972,6 +1982,9 @@ class SafetyGate:
         self.auto_return = auto_return
         self.auto_send = auto_send and auto_return  # a message often goes out with Return
         self.opened = ""  # the app or address the last `open` named
+        self.closed = 0  # what this run has closed or quit so far
+        # The user's whole request was "press Enter" (session.run_instant).
+        self.said_return = False
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -2058,6 +2071,54 @@ class SafetyGate:
         only to ask more often (a messaging app, a terminal), never less."""
         return [self.opened] if self.opened else []
 
+    def user_closes(self) -> int:
+        """How many tabs or windows the user's own request asks to close, with
+        a browser in front, which can open a tab again. Only a gate that knows
+        the request and the front app can say so (dispatch.WireGate)."""
+        return 0
+
+    def without_password(self) -> list[dict] | None:
+        """The controls on the screen, when the client read all of them and
+        found no password field; else None. Only a gate with a client's
+        element tables can say (dispatch.WireGate)."""
+        return None
+
+    def opens_sign_in(self, cmd: Command, els: Sequence[dict], held: Iterable[str] = ()) -> bool:
+        """With auto_return: a click on a control called just "Login" or
+        "Sign in" while no password field is on the screen. It opens the
+        sign-in page; there is no password to send yet. With one there, the
+        same button signs in, and asks."""
+        if not self.auto_return or cmd.verb not in ("click", "el_press") or not els:
+            return False
+        if self.held_keys(held) or self.mouse_held(held) or cmd.args.get("button", "left") != "left":
+            return False
+        if any(not _named_sign_in(el) or element_dialog(el) for el in els):
+            return False
+        shown = self.without_password()
+        if shown is None:
+            return False
+        listed = {(el.get("role"), element_name(el)) for el in shown}
+        if any((el.get("role"), element_name(el)) not in listed for el in els):
+            return False  # the screen has changed since the line was planned
+        # A password shown in the clear is a plain text field.
+        return not any(
+            str(el.get("role") or "") in TEXT_INPUT_ROLES and any(SECRET_LIKE.search(n) for n in element_names(el))
+            for el in shown
+        )
+
+    def asked_to_close(self, cmd: Command, held: Iterable[str] = ()) -> bool:
+        """With auto_return: this line closes a tab or window the user asked
+        to close, so asking again would only repeat them. As many per run as
+        they said ("teeno tab band karo": three); quitting, and any further
+        close, still ask."""
+        one = {"control", "w"} if self.platform != "macos" else {"cmd", "w"}
+        return (
+            self.auto_return
+            and cmd.verb == "press"
+            and self.keys_down(cmd, held) == one
+            and self.closed < self.user_closes()
+        )
+
     def lets_send(self, cmd: Command, context: str, els: Sequence[dict]) -> bool:
         """auto_send covers this line: the user turned it on and nothing
         about the line, its target or the task is about money."""
@@ -2067,10 +2128,14 @@ class SafetyGate:
         return not any(MONEY.search(t) for t in about)
 
     def return_asks(self, els: Sequence[dict], context: str, app: str | None, sends: bool) -> str:
-        """With auto_return: why a plain Return still asks, or ""."""
+        """With auto_return: why a plain Return still asks, or "". A user who
+        just said "press Enter" has answered whether to send the message or
+        run the command; signing in, paying and deleting still ask."""
         near = self.near_apps()
+        said = self.said_return
+        sends = sends or said
         messaging = not sends and any(MESSAGING_APP.search(n) for n in near)
-        terminal = any(TERMINAL_APP.search(n) for n in near)
+        terminal = not said and any(TERMINAL_APP.search(n) for n in near)
         sure = bool(els)
         for el in els:
             if searches(el):
@@ -2079,7 +2144,7 @@ class SafetyGate:
             what = f"the focused element is {element_describe(el)}"
             text_input = role in TEXT_INPUT_ROLES
             around = [n.replace("_", " ") for n in element_surroundings(el)]
-            if text_input and (terminal or any(TERMINAL_LIKE.search(n) for n in around)):
+            if text_input and not said and (terminal or any(TERMINAL_LIKE.search(n) for n in around)):
                 return f"{what}, where Return runs a command"
             if editor_text_area(el, app):
                 continue
@@ -2092,7 +2157,7 @@ class SafetyGate:
         if sure:
             return ""
         # Nothing says what Return would press: the app and the task decide.
-        if terminal or TERMINAL_TASK.search(context):
+        if terminal or (not said and TERMINAL_TASK.search(context)):
             return "the focused element is unknown, and Return may run a command"
         if not sends and (messaging or MESSAGING_TASK.search(context) or SEND_WORDS.search(context)):
             return "the focused element is unknown, and Return may send"
@@ -2176,7 +2241,10 @@ class SafetyGate:
             # A combo fires once a non-modifier key is down with it: holding
             # cmd alone does nothing yet, but cmd joining a held delete
             # repeats as Cmd+Delete.
-            return self._combo(keys, sends)
+            v = self._combo(keys, sends)
+            if v is not None and v.reason.startswith(CLOSE_REASON) and self.asked_to_close(cmd, held):
+                return None
+            return v
         return None
 
     def needs_risk_check(self, cmd: Command, held: Iterable[str] = ()) -> bool:
@@ -2366,8 +2434,24 @@ class SafetyGate:
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
         lets Return in a text area run without asking."""
-        if self.auto_return:
-            return await self._assess_auto(cmd, frame, context, under, targets, held, allow_fast, app)
+        check = self._assess_auto if self.auto_return else self._assess
+        v = await check(cmd, frame, context, under, targets, held, allow_fast, app)
+        if v.action == "confirm" and not v.about:
+            v.about = self._describe(cmd, under, targets)
+        return v
+
+    async def _assess(
+        self,
+        cmd: Command,
+        frame: Frame | None,
+        context: str,
+        under: str,
+        targets: Sequence[dict],
+        held: Iterable[str],
+        allow_fast: bool,
+        app: str | None,
+    ) -> Verdict:
+        """`assess` with auto_return off."""
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
@@ -2434,6 +2518,10 @@ class SafetyGate:
             return v
         if not self.needs_risk_check(cmd, held):
             return Verdict("allow", passes=passes)
+        if self.asked_to_close(cmd, held):
+            return Verdict("allow", "the user asked to close it", passes=passes)
+        if self.opens_sign_in(cmd, els, held):
+            return Verdict("allow", "opens the sign-in page", passes=passes)
         why = self.fast_allow(cmd, held) if allow_fast else None
         if why is not None:
             return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True, passes=passes)
@@ -2514,7 +2602,7 @@ class SafetyGate:
             if again is None and v.recheck is not None and (why := v.recheck()):
                 again = Verdict("confirm", why)
             if again is not None and again.action != "allow":
-                v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
+                v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend, about=v.about)
         line = self.line_check(cmd)
         if line is not None and v.action != "deny" and (line.action == "deny" or v.action == "allow"):
             # Escalate only: a Return runs the whole line typed before it.
@@ -2611,6 +2699,8 @@ class SafetyGate:
                     self.held.discard(cmd.args["key"])
             elif cmd.verb == "open":
                 self.opened = opened_name(str(cmd.args.get("text") or ""))
+            if self.closes(cmd):
+                self.closed += 1
             self.track_line(cmd)
         return v
 

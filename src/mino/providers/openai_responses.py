@@ -19,6 +19,7 @@ from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
 # default: that is what model_picks.json measured.
 ALWAYS_THINKS = ("gpt-6.2-sol", "gpt-6.3-astra")
 THINKING_HEADROOM = 2048
+HARD_HEADROOM = 8192  # after a mistake, at medium effort
 
 
 def always_thinks(model: str) -> bool:
@@ -50,6 +51,10 @@ class OpenAIResponses:
         self.name = f"openai:{model}"
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        self.effort = "low"  # of the models in ALWAYS_THINKS
+
+    def think(self, effort: str) -> None:
+        self.effort = "medium" if effort == "hard" else "low"
 
     async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens=800):
         self.timing = StreamTiming()
@@ -61,8 +66,8 @@ class OpenAIResponses:
             "max_output_tokens": max_tokens,
         }
         if always_thinks(self.model):
-            body["reasoning"] = {"effort": "low"}
-            body["max_output_tokens"] = max_tokens + THINKING_HEADROOM
+            body["reasoning"] = {"effort": self.effort}
+            body["max_output_tokens"] = max_tokens + (THINKING_HEADROOM if self.effort == "low" else HARD_HEADROOM)
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
         key = self.api_key or os.environ.get("OPENAI_API_KEY")

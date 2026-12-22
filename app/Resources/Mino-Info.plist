@@ -35,7 +35,7 @@
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Mino looks at your screen so it can see what you ask about and check its own work.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Mino listens while you hold the talk key so you can ask for things with your voice.</string>
+	<string>Mino listens while you hold the talk key, and for your yes or no when it asks you something, so you can use your voice.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>When your speech setting cannot transcribe a push to talk, Mino uses Apple's speech recognition on this Mac. Nothing is sent for it.</string>
 	<key>NSAppleEventsUsageDescription</key>

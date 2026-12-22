@@ -61,6 +61,11 @@ public struct SessionConfig {
     public var speech: SpeechSettings?
     /// The OpenAI key for the optional cloud voice, read only when it is picked.
     public var speechKey: () -> String? = { nil }
+    /// Ask before a critical step out loud and listen for the answer
+    /// (SpokenAsk.swift). Off: the card's buttons, and typed words, answer.
+    public var askAloud = false
+    /// The language of those questions: "auto" (the request's), "en" or "hi".
+    public var askLanguage = "auto"
     /// Push to talk's last speech path (OnDeviceSpeech.swift): nil = none
     /// (mino-client). The app passes Apple's on-device recognizer.
     public var onDeviceSpeech: OnDeviceRecognizer?
@@ -75,10 +80,16 @@ public struct SessionConfig {
     /// Demo model (which never looks at the frame), so the test proves the
     /// brain and the session without recording anything.
     public var blankFrames = false
-    /// The model sees its own drawings in the frames (Settings > Drawings,
-    /// on by default). Full-screen capture only: Private mode frames never
-    /// hold the drawing layer.
+    /// The model may see its own drawings in the frames (Settings > Drawings,
+    /// on by default).
     public var drawingsVisible = true
+    /// Whether it does. Only in Guide, where drawing is the work and it checks
+    /// where it drew: in a mode that acts, a ring around a button covers it,
+    /// and looks like something the click changed. Full-screen capture only:
+    /// Private mode frames never hold the drawing layer.
+    public var modelSeesDrawings: Bool {
+        drawingsVisible && mode == .guide && captureMode == .screen && !isPrivate
+    }
     public init() {}
 }
 
@@ -138,6 +149,8 @@ public final class ClientSession {
     public private(set) var stopped = false
     private var planning = false
     private var takeoverPending = false
+    /// Why the running task was stopped, shown on the next "Paused".
+    private var stopReason: String?
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
@@ -146,6 +159,8 @@ public final class ClientSession {
     var tap: UserInputTap?
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
+    /// The lists of suggestions open when each frame went out (`Executor.listsSeen`).
+    var lists: [UInt32: Set<Int>] = [:]
     var latest: Mapping?
     /// Runs dry-run commands. Internal so tests can read what it recorded.
     let simulation = Executor(mode: .dryRun)
@@ -202,6 +217,18 @@ public final class ClientSession {
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
 
+    /// Asks before a critical step, copied from `config` so Settings can
+    /// change it on the open session. Replaceable (tests use a fake).
+    public var askAloud: Bool
+    public var askVoice: AskVoice
+    /// The app's microphone, opened for one answer at a time. nil: the
+    /// question is spoken, and the buttons or typed words answer it.
+    public var answerMicrophone: AnswerMicrophone?
+    /// The question on the card, until it is answered.
+    private(set) var ask: SpokenAsk?
+    /// The confirmation waiting for the user, if any.
+    public var openQuestion: String? { overlay?.model.confirm?.id }
+
     /// For a drawing at a point: the window under it (the drawing follows it)
     /// and the password fields of the app to check (frames only). Tests
     /// replace it so they never read the real screen.
@@ -211,10 +238,17 @@ public final class ClientSession {
         return (win, owner.map { SecureFields.rects(pid: $0) } ?? [])
     }
 
+    /// Where a step without a point happens. Tests replace it so they never
+    /// read the real screen.
+    var stepLook: (_ pid: pid_t, _ focus: Bool) -> StepView.Place = StepView.look
+    func isCurrent(_ ticket: UUID) -> Bool { generation == ticket && !stopped }
+
     public init(config: SessionConfig, overlay: OverlayController? = nil) {
         self.config = config
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
+        askAloud = config.askAloud
+        askVoice = Self.askVoice(config.speech)
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
@@ -247,10 +281,17 @@ public final class ClientSession {
     /// Swap the voice (Settings > Voice changed): stops the old one first.
     public func setSpeech(_ settings: SpeechSettings?, key: () -> String?) {
         speaker?.stop()
+        if ask == nil { askVoice = Self.askVoice(settings) }
         speaker = settings.flatMap { Speech.make($0, openAIKey: key) }
         if let cloud = speaker as? OpenAISpeech {
             cloud.onError = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         }
+    }
+
+    /// Questions are always spoken on this Mac: the cloud voice would keep
+    /// the user waiting, and a question can quote a file or a message.
+    static func askVoice(_ s: SpeechSettings?) -> AskVoice {
+        SystemAskVoice(voice: s?.engine == .system ? s?.voice : nil, rate: s?.rate ?? 0.5)
     }
 
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
@@ -273,8 +314,8 @@ public final class ClientSession {
     var capabilities: [String] {
         var c = Mino.capabilities
         if overlay != nil {
-            c.append("draw")
-            if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
+            c += ["draw", "ask.question"]
+            if config.modelSeesDrawings { c.append("draw.visible") }
         }
         if sharesWholeScreen { c += ["ax.elements.screen", "open.front"] }
         return c
@@ -284,10 +325,11 @@ public final class ClientSession {
 
     public func start() {
         KeyboardLayout.shared.warmUp()
+        AXPermission.limitWaits()
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
         connection.onMedia = { [weak self] m in
-            guard let self, self.mayTalk, m.kind == .voice, self.speakLive, !self.stopped else { return }
+            guard let self, self.mayTalk, m.kind == .voice, self.speakLive, !self.stopped, !self.liveHeld.on else { return }
             self.voice.play(m.payload)
         }
         connection.onClose = { [weak self] why in
@@ -299,11 +341,14 @@ public final class ClientSession {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
-            t.onDecision = { [weak self] d, _ in
-                DispatchQueue.main.async { self?.userInput(d) }
+            t.onDecision = { [weak self] d, input in
+                DispatchQueue.main.async { self?.userInput(d, cause: input.cause) }
             }
             t.onEscape = { [weak self] in
-                DispatchQueue.main.async { self?.escapePressed() }
+                DispatchQueue.main.async {
+                    self?.escapePressed()
+                    self?.overlay?.model.answerConfirm(false)  // Esc on a question is a no
+                }
             }
             if !t.start() {
                 if config.mode == .drive {
@@ -317,20 +362,27 @@ public final class ClientSession {
             events.log("input tap off for this session")
         }
         connection.connect()
+        wireOverlay()
+        installCrashRelease()
+    }
+
+    /// What the user does on the companion and the drawings, sent on.
+    func wireOverlay() {
         overlay?.model.onStop = { [weak self] in self?.userStop() }
         overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
+            self?.endAsk()
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
         overlay?.drawing.store.onEvent = { [weak self] e in
             guard let self, !self.stopped else { return }
             self.send(EventType.drawEvent, e)
         }
-        installCrashRelease()
     }
 
     public func close() {
         stopped = true
+        endAsk()
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
@@ -352,7 +404,8 @@ public final class ClientSession {
         let displays = Displays.all().map(Displays.info)
         let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
                                    capture: config.captureMode, confirmations: config.confirmations,
-                                   autoReturn: config.autoReturn, autoSend: config.autoSend, capabilities: capabilities)
+                                   autoReturn: config.autoReturn, autoSend: config.autoSend, askLanguage: config.askLanguage,
+                                   capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
             o["drive_consent"] = .bool(config.driveConsent)
@@ -398,6 +451,7 @@ public final class ClientSession {
         let screenElements = sharesWholeScreen && c.screen_elements == true
         executor.screenElements = screenElements
         simulation.screenElements = screenElements
+        frameMaxEdge = c.frame_max_edge
         if config.captureEnabled {
             startCapture()
         } else if config.blankFrames {
@@ -500,8 +554,14 @@ public final class ClientSession {
         ]
     }
 
+    /// What `session.created` asked for (`frame_max_edge`).
+    var frameMaxEdge: Int?
+
     func configCapture() -> CaptureOptions {
         var o = config.capture
+        // Small controls stay readable: a 16 px icon of a 1920 px screen is
+        // 10 blurred pixels in a 1280 px frame. Never smaller than set here.
+        if let edge = frameMaxEdge { o.maxEdge = max(o.maxEdge, min(edge, CaptureOptions.sharpestEdge)) }
         if o.targetApp == nil { o.targetApp = config.targetApp }
         o.mode = config.captureMode
         // Screen mode: the display the user is working on (the pointer's).
@@ -528,7 +588,24 @@ public final class ClientSession {
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
     }
 
+    /// The microphone's audio: push to talk, and all of it while Live is on.
     public func sendAudio(_ chunk: Data, seq: UInt32) {
+        guard !liveHeld.on else { return }
+        post(audio: chunk, seq: seq)
+    }
+
+    /// While Mino asks out loud with Live on, the Live model neither hears the
+    /// question and the answer nor talks over them. Read on the microphone's
+    /// and the connection's threads.
+    final class Held: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held = false
+        var on: Bool { lock.withLock { held } }
+        func set(_ on: Bool) { lock.withLock { held = on } }
+    }
+    let liveHeld = Held()
+
+    private func post(audio chunk: Data, seq: UInt32) {
         guard mayTalk else { return }
         talk.keep(chunk)
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
@@ -563,9 +640,12 @@ public final class ClientSession {
     /// Apple's on-device speech tries the copy kept on this Mac. The text goes
     /// to the brain like a typed request; when nothing on this Mac can
     /// transcribe it, the brain's message (which says what to set up) shows.
-    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent) async {
+    /// `confirm`: the recording answers that question.
+    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent, confirm: String? = nil, hindi: Bool = false) async {
         let recognizer = config.onDeviceSpeech
-        let locale = config.speechLocale
+        var locale = config.speechLocale
+        let hi = Locale(identifier: "hi-IN")
+        if hindi, recognizer?.supportsOnDevice(hi) == true { locale = hi }
         let choice = await SpeechFallback.choose(brainAsked: e.speech_fallback == true, recognizer: recognizer,
                                                  locale: locale, hasAudio: !pcm.isEmpty)
         var text: String?
@@ -573,10 +653,17 @@ public final class ClientSession {
             text = try? await recognizer.transcribe(pcm, locale: locale)
         }
         let heard = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        await MainActor.run { self.finishOnDevice(heard, after: e) }
+        await MainActor.run { self.finishOnDevice(heard, after: e, confirm: confirm) }
     }
 
-    func finishOnDevice(_ text: String, after e: ErrorEvent) {
+    func finishOnDevice(_ text: String, after e: ErrorEvent, confirm: String? = nil) {
+        if let confirm {
+            guard confirm == openQuestion else { return }  // answered another way meanwhile
+            if text.isEmpty { ask?.giveUp() } else {
+                send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true, confirmID: confirm))
+            }
+            return
+        }
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
@@ -601,10 +688,16 @@ public final class ClientSession {
     /// Push to talk released. Carries the pointer at that moment, so a spoken
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
-    public func endAudio() {
+    /// `confirm`: the recording answers that question and is never a request.
+    public func endAudio(confirm: String? = nil) {
         talk.end()
         let p = Displays.pointer
-        send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
+        send(EventType.inputAudioEnd, AudioEnd(pointer: .init(x: Double(p.x).rounded(), y: Double(p.y).rounded()), confirm_id: confirm))
+    }
+
+    struct AudioEnd: Encodable {
+        var pointer: ClientState.Point
+        var confirm_id: String?
     }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
@@ -669,7 +762,7 @@ public final class ClientSession {
         let mapping = latest, visibleOnly = sharesWholeScreen
         let t0 = Date()
         axWork.async { [weak self] in
-            let app = AXSearch.app(target: target, bound: bound)
+            let app = AXSearch.shownApp(target: target, bound: bound)
             let (name, els) = AXSearch.elements(of: app, mapping: mapping, visibleOnly: visibleOnly)
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
@@ -722,9 +815,10 @@ public final class ClientSession {
         if framesHeld != nil { heldFrames(nil, since: 0) }
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
         send(EventType.mediaFrameMeta, f.meta)
-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
+        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, samples: f.samples)
         frames[f.seq] = f.mapping
-        if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
+        lists[f.seq] = Apps.lists(Apps.windowRows())
+        if frames.count > 64, let oldest = frames.keys.min() { (frames[oldest], lists[oldest]) = (nil, nil) }
         latest = f.mapping
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping, samePicture: f.changedRect?.isEmpty == true)
@@ -734,6 +828,7 @@ public final class ClientSession {
 
     var tables = ElementTableStore<AXNode>()
     var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int])?
+    var lastNoPassword = false
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
@@ -761,7 +856,7 @@ public final class ClientSession {
                 // Nothing is acting: an unchanged screen keeps its table, and
                 // a changing one (a video) is read once a second.
                 if samePicture, let last = lastTable, lastTablePID != nil, lastTablePID == Apps.frontmost?.processIdentifier {
-                    publishTable(seq: seq, mapping: mapping, entries: last.entries, truncated: false)
+                    publishTable(seq: seq, mapping: mapping, entries: last.entries, truncated: false, noPassword: lastNoPassword)
                     return
                 }
                 let wait = Self.idleElementInterval - (clock.now() - lastElementRead)
@@ -788,8 +883,8 @@ public final class ClientSession {
         lastElementRead = clock.now()
         axWork.async { [weak self] in
             let t0 = Date()
-            let app = AXSearch.app(target: target, bound: bound)
-            let (entries, truncated) = ElementReader.table(of: app, mapping: mapping, visibleOnly: wholeScreen)
+            let app = AXSearch.shownApp(target: target, bound: bound)
+            let (entries, truncated, noPassword) = ElementReader.table(of: app, mapping: mapping, visibleOnly: wholeScreen)
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -797,7 +892,7 @@ public final class ClientSession {
                 self.lastTablePID = app?.processIdentifier
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
-                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
+                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, noPassword: noPassword)
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -806,17 +901,19 @@ public final class ClientSession {
         }
     }
 
-    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
+    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool, noPassword: Bool = false) {
         guard connection.isOpen else { return }
+        lastNoPassword = noPassword
         let size = [mapping.shotW, mapping.shotH]
         if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
-            send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
+            send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true,
+                                                          noPassword: noPassword))
             return
         }
         let id = tables.add(entries)
         lastTable = (id, entries, size)
         send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
-                                              truncated: truncated ? true : nil))
+                                              truncated: truncated ? true : nil, noPassword: noPassword))
     }
 
     /// The label the overlay shows for the brain's `label`. "Listening" is
@@ -961,7 +1058,12 @@ public final class ClientSession {
                     takeoverPending = false
                     halt(nack: nil)
                 }
-                overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
+                if l.label == "Paused", let why = stopReason {
+                    overlay?.model.set(state: .paused, text: why)
+                } else {
+                    overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
+                }
+                stopReason = nil
                 events.label(l)
             }
         case EventType.commands:
@@ -989,6 +1091,8 @@ public final class ClientSession {
         case EventType.confirmRequest:
             guard !takeoverPending else { return }
             if let r = try? env.payload(ConfirmRequest.self) { confirm(r) }
+        case EventType.confirmHeard:
+            if let h = try? env.payload(ConfirmHeard.self) { heard(h) }
         case EventType.inkDraw:
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:
@@ -1004,7 +1108,9 @@ public final class ClientSession {
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
                 if !l.on { voice.flush() }
-                overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                // Leaving Waiting answers an open question no: right when Live
+                // ends, since what it was about to do ends with it.
+                if !l.on || openQuestion == nil { overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle) }
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
             }
@@ -1016,13 +1122,17 @@ public final class ClientSession {
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
                 if a.interrupted == true { voice.flush() }
-                if a.who == "user", a.active, !busy { overlay?.model.set(state: .listening) }
+                if a.who == "user", a.active, !busy, openQuestion == nil { overlay?.model.set(state: .listening) }
                 events.liveActivity(a)
             }
         case EventType.clockReport:
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
+                if e.code.hasPrefix("audio"), let a = ask, a.id == openQuestion, a.phase == .checking {
+                    answerFailed(a, e)
+                    return
+                }
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
                     let pcm = talk.take()
                     if !pcm.isEmpty {
@@ -1069,14 +1179,91 @@ public final class ClientSession {
 
     func confirm(_ r: ConfirmRequest) {
         if let o = overlay {
+            endAsk()
+            speaker?.stop()  // the question is what to listen to now
+            if live != nil, askAloud { voice.flush() }
+            // The brain stops waiting after its own countdown, whatever pauses this one.
+            let limit = r.question != nil && r.countdown_s.isFinite && r.countdown_s > 0
+                ? max(1, r.countdown_s - Self.answerTravel) : .infinity
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
+                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown),
+                                   question: r.question, limit: limit)
+            showQuestion(r.confirm_id)
+            if let q = r.question { startAsk(r.confirm_id, q) }
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
             send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
         }
     }
+
+    /// A late yes must still reach the brain before it stops waiting.
+    static let answerTravel = 3.0
+
+    // MARK: - Asking out loud (SpokenAsk.swift)
+
+    private func startAsk(_ id: String, _ q: ConfirmRequest.Question) {
+        let a = SpokenAsk(id: id, question: q, voice: askVoice, microphone: answerMicrophone)
+        a.onPhase = { [weak self] phase, heard in
+            guard let self else { return }
+            self.liveHeld.set(self.live != nil && phase != .buttons)
+            self.overlay?.model.setAsk(phase, heard: heard)
+        }
+        a.onLevel = { [weak self] in self?.overlay?.model.setMicLevel($0) }
+        a.onAnswer = { [weak self] in self?.sendAnswer($0, confirm: id) }
+        ask = a
+        // Live's microphone is open already and answers the question
+        // (`AnswerMicrophone`). Somebody holding the talk keys is talking: the
+        // card asks.
+        if askAloud, live != nil || !microphoneCapturing, !stopped { a.start() }
+    }
+
+    private func endAsk() {
+        ask?.end()
+        ask = nil
+        liveHeld.set(false)
+    }
+
+    /// One whole recorded answer. The brain reads it and sends `confirm.heard`.
+    func sendAnswer(_ pcm: Data, confirm id: String) {
+        guard id == openQuestion, !stopped else { return }
+        beginTalk()
+        if live != nil { send(EventType.inputAudioStart, ["confirm_id": id]) }  // not for the Live model
+        let size = 1920  // 40 ms, like the microphone's chunks
+        for (i, at) in stride(from: 0, to: pcm.count, by: size).enumerated() {
+            post(audio: Data(pcm.dropFirst(at).prefix(size)), seq: UInt32(i))
+        }
+        endAudio(confirm: id)
+    }
+
+    /// What the brain made of it. The yes counts here, on the card, like a click.
+    private func heard(_ h: ConfirmHeard) {
+        guard let o = overlay, h.confirm_id == openQuestion else { return }
+        switch h.answer {
+        case "yes": o.model.answerConfirm(true, source: .words)
+        case "no": o.model.answerConfirm(false, source: .words)
+        default:
+            events.log("confirmation \(h.confirm_id): the answer was neither yes nor no")
+            ask?.notUnderstood(h.text)
+        }
+    }
+
+    /// The brain could not transcribe the answer: this Mac tries, else the
+    /// buttons stay. The question stays open either way.
+    private func answerFailed(_ a: SpokenAsk, _ e: ErrorEvent) {
+        let pcm = e.speech_fallback == true && config.onDeviceSpeech != nil ? talk.take() : Data()
+        guard !pcm.isEmpty else {
+            events.log("the spoken answer was not transcribed: \(e.message)")
+            a.giveUp()
+            return
+        }
+        Task { await self.transcribeOnDevice(pcm, after: e, confirm: a.id, hindi: a.question.lang == "hi") }
+    }
+
+    /// The talk keys while a question is open: what is said answers it.
+    public func talkKey(down: Bool) { ask?.talkKey(down: down) }
+    /// They could not open the microphone: the buttons remain.
+    public func talkFailed() { ask?.giveUp() }
 
     func ink(_ i: InkDraw) {
         guard let o = overlay, let m = latest else { return }
@@ -1093,7 +1280,7 @@ public final class ClientSession {
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         overlay?.model.say(text)
-        if live == nil, !stopped { speaker?.speak(text) }
+        if live == nil, !stopped, openQuestion == nil { speaker?.speak(text) }
         events.say(text)
     }
 
@@ -1259,6 +1446,16 @@ public final class ClientSession {
         let cmd = queue.removeFirst()
         inFlight = cmd
         busy = true
+        start(cmd)
+    }
+
+    /// Before a line is dropped for a changed screen, a newer picture is
+    /// waited for: the newest one often still shows the line before it at
+    /// work (a card being dragged, a column lit up under it).
+    static let looks = 2, lookAfterMs = 300
+
+    /// `looked`: how many times its place on the screen was looked at again.
+    func start(_ cmd: WireCommand, looked: Int = 0) {
         // An Insert's `type` line, checked before any backend is picked.
         if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
             insertPending = false
@@ -1295,9 +1492,18 @@ public final class ClientSession {
         // own frame: a screen that changed since is not a reason to fail it
         // (public #938).
         let readsItsFrame: Bool = { if case .inspect = command { return true } else { return false } }()
-        if !readsItsFrame, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-            return
+        if !readsItsFrame, let pt = command.point {
+            if looked < Self.looks, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Self.lookAfterMs)) { [weak self] in
+                    guard let self, self.generation == ticket else { return }
+                    self.start(cmd, looked: looked + 1)
+                }
+                return
+            }
+            if history.drops(seq: cmd.frame_seq, now: clock.now(), point: pt) {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
         if case .wait(let ms) = command {
@@ -1320,13 +1526,18 @@ public final class ClientSession {
             return
         }
         // The action runs now; the Drop flies to the target alongside it.
+        if let text = StepView.caption(command) { overlay?.model.doing(text) }
         if let pt = command.point, let m = mapping, let o = overlay, config.flyToTargets {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
             o.model.fly(to: CGPoint(x: g.x, y: g.y))
+        } else {
+            showStep(command, ticket: ticket)
         }
+        let seen = cmd.frame_seq.flatMap { lists[$0] }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
+            backend.listsSeen = seen
             let out = backend.execute(command, mapping: mapping)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
@@ -1346,6 +1557,10 @@ public final class ClientSession {
             return
         }
         let mapping = latest
+        // A table never lists a password field, so typed text may show.
+        let i = entry.info
+        let name = [i.title, i.label, i.placeholder, i.help].compactMap { $0 }.first { !$0.isEmpty }
+        if let text = StepView.caption(command, name: name, known: true) { overlay?.model.doing(text) }
         if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
             o.model.fly(to: CGPoint(x: c.x, y: c.y))
         }
@@ -1396,10 +1611,10 @@ public final class ClientSession {
 
     // MARK: - Stop paths
 
-    func userInput(_ d: InputArbiter.Decision) {
+    func userInput(_ d: InputArbiter.Decision, cause: TakeoverCause? = nil) {
         switch d {
         case .ignore: return
-        case .interrupt: halt(nack: .userInput)
+        case .interrupt: halt(nack: .userInput, cause: cause)
         case .killAll:
             halt(nack: .escape)
             stopped = true
@@ -1413,7 +1628,7 @@ public final class ClientSession {
     }
 
     /// Cancel pending work, release held input, tell the brain.
-    func halt(nack scope: NackScope?) {
+    func halt(nack scope: NackScope?, cause: TakeoverCause? = nil) {
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
@@ -1436,9 +1651,12 @@ public final class ClientSession {
         }
         guard let scope else { return }
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
-            if scope == .userInput { takeoverPending = true }
-            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
-            events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
+            if scope == .userInput {
+                takeoverPending = true
+                stopReason = cause?.words
+            }
+            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released, cause: cause))
+            events.log("nack \(scope.rawValue) cause=\(cause?.rawValue ?? "-") cmds=\(ids) released=\(released)")
         }
     }
 

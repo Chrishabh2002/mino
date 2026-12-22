@@ -46,6 +46,26 @@ import Testing
         #expect(s.acceptsTakeover)
     }
 
+    /// A task that stops says what stopped it, and the next one starts clean.
+    @MainActor @Test func aStoppedTaskSaysWhatTheUserDid() {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.driveConsent = true
+        config.captureEnabled = false
+        let overlay = OverlayController()
+        let s = ClientSession(config: config, overlay: overlay)
+        func label(_ l: String) { s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string(l)])) }
+        label("Thinking")
+        s.userInput(.interrupt, cause: .pointer)
+        label("Paused")
+        #expect(overlay.model.labelText == "Stopped: you moved the mouse")
+        label("Thinking")
+        #expect(overlay.model.labelText != "Stopped: you moved the mouse")
+        s.userInput(.interrupt)  // nothing known: only "Paused"
+        label("Paused")
+        #expect(!overlay.model.labelText.hasPrefix("Stopped: you"))
+    }
+
     @MainActor @Test func typingDuringGuideBackgroundOrConfirmationDoesNotCancelTheTask() {
         for mode in InputMode.allCases {
             var config = SessionConfig()

@@ -42,7 +42,6 @@ public enum Theme {
     public enum Gradient {
         public static func colors(for s: BuddyState) -> [Color] {
             switch s {
-            case .waiting, .paused: return [Palette.hold.opacity(0.85), Palette.hold, Palette.holdDeep]
             case .error: return [Palette.cutaway.opacity(0.85), Palette.cutaway, Palette.cutaway]
             default: return glass
             }
@@ -163,7 +162,7 @@ public enum BuddyState: String, CaseIterable, Sendable {
 
     public var dot: Color {
         switch self {
-        case .waiting, .paused: return Theme.Palette.hold
+        case .paused: return Theme.Palette.ink3
         case .error: return Theme.Palette.cutaway
         case .done: return Theme.Palette.landed
         default: return Theme.Palette.canopy

@@ -117,6 +117,7 @@ flowchart LR
 - **Spoken replies, off by default.** Answers are written on screen. Turn on Speak replies (Settings > Voice) and every reply is spoken as it arrives, on your Mac with no key and no network. An OpenAI voice is optional. The talk shortcut (⌃Space by default) or Esc stops it at once.
 - **Any model.** One `vendor:model` string picks the planner: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM or any OpenAI-compatible server. Or your ChatGPT plan, with no API key, through the Codex CLI you already signed in with. No vendor SDKs; every adapter is a thin HTTP client.
 - **Pick a model by clicking (Mac).** Claude, OpenAI, Gemini, OpenRouter, DeepSeek, your ChatGPT plan or a model on this Mac, each with its key field, its models and whether Mino has measured them. See [Choose a model](#choose-a-model).
+- **It checks its own work.** Before each step Mino notes what it sees and whether the last step worked. Whether a click did anything is measured on the two screenshots, around the place it clicked: a blinking cursor or the clock does not count. A task counts as done only when the screen shows it; otherwise Mino goes on, or tells you what it could not confirm. What it read on earlier pages of a task stays with it, and a code that stood on none of them is questioned before it is typed.
 - **The best model by default.** On first launch Mino picks the best working model from the public benchmark ([BENCHMARKS.md](BENCHMARKS.md)), one that passed every safety check, and keeps that pick. A model you choose always wins.
 - **Sign in with ChatGPT (Mac).** One click runs the Codex sign-in and switches to your ChatGPT plan, with the usual disclosure first.
 - **Full-duplex Live voice (opt-in).** Google's gemini-live-duplex-1 listens while it talks: talk over it and its voice and running actions stop; say "stop" and the work stops. See [Live mode](#live-mode-preview).
@@ -205,7 +206,9 @@ mino notes remove Mail                                             # or: mino no
 
 Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
 
-- **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
+- **It sees the controls, not only the picture.** Live gets a numbered list of the buttons, fields and links on the screen, read from the app's accessibility tree, and what changed in it after each action. It clicks and types by number (`press #12`, `type #7 "text"`) instead of guessing pixels. A number keeps meaning the same control while Live is on. After typing, Mino reads the field back and stops if the text is not there. Apps that do not describe their controls still work by position. Pictures go to Gemini Live at its high detail setting.
+- **Tools.** `act` runs command lines, `look` reads the screen again and answers a question about it, `find` resolves a described target: a control that clearly has that name is taken from the app's accessibility tree, and for anything else ("first video", "login" on a "Sign in" button) the planner's model looks at the screen and picks the control, `check` looks at the screen to see whether something is done (the decision model, or the planner when that one is `local`), `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
+- **It checks its work.** After Live acts and says it is finished, the planner's model looks at the screen and compares it with what you asked. If something is missing, Live is told what, and carries on (twice at most).
 - **Same safety.** Every action goes through the same gate as the rest of Mino: confirmation for sends, deletes, payments and credentials, the Dry-run, Background and Drive modes, and Esc twice. Raw coordinates are only accepted near something `find` returned.
 - **Privacy.** Live streams your voice and the whole screen to the Live model while it is on. In Private mode only the app you pick is captured and read: accessibility lookups read that app only and anything outside its windows is masked out of the frames. Password field values are never read in either mode.
 - **Providers.** `live_provider` in `mino.toml`: `gemini-live:<model>` (default) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
@@ -278,7 +281,7 @@ The on-device Canary model uses this setting for English (`en`), French (`fr`), 
 |---|---|
 | Screen Recording | frames for the model |
 | Accessibility | pressing buttons, focusing fields and inserting text; posting input; noticing when you touch the mouse or keyboard |
-| Microphone | push to talk, open only while the talk shortcut (⌃Space by default) is held |
+| Microphone | push to talk, open while the talk shortcut (⌃Space by default) is held, and for your yes or no after Mino asks something out loud |
 | Input Monitoring | only if macOS refuses the listen-only input tap without it |
 
 If screen capture cannot start, the overlay says why. Check Screen Recording for Mino under System Settings > Privacy & Security; after granting it, quit and reopen Mino, since macOS applies the permission only to a new launch. In Private mode, select an app and keep its window visible on the current desktop, then reconnect. Private mode never falls back to sharing your whole display.
@@ -298,10 +301,10 @@ If screen capture cannot start, the overlay says why. Check Screen Recording for
 
 In Drive and Dry-run, moving the mouse or typing can interrupt a request while the model is still planning. Use the confirmation prompt normally when Mino asks for approval.
 
-In every mode, **Esc twice** within one second stops everything. Actions that need your confirmation show a countdown pill with Cancel and Now:
+In every mode, **Esc twice** within one second stops everything. While a task runs, the edges of your screen glow and the companion goes to each step and says what it does ("Typing", "Pressing ⌘T"). Before a step it must not take alone, Mino asks you out loud, listens, and does it when you say yes ("haan" works too). The same question is on a card with No and Yes:
 
 <p align="center">
-  <img src="assets/mino-app-confirm-light.png" alt="A confirmation pill over a Directory window: Press Search in 30 seconds, with Cancel and Now buttons, while the paused Mino companion waits on the Search button." width="600">
+  <img src="assets/mino-app-confirm-light.png" alt="A question card over a Directory window: Should I press Enter? Say yes or no, with No and Yes buttons, while the Mino companion waits with a question mark on the Search button." width="600">
 </p>
 
 The companion shows what Mino is doing at a glance:
@@ -310,7 +313,7 @@ The companion shows what Mino is doing at a glance:
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/mino-app-states-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/mino-app-states-light.png">
-    <img src="assets/mino-app-states-light.png" alt="The Mino companion in eleven states. Listening smiles and nods along, Thinking looks up and shimmers, Working flies and leaves a trail, Done has landed and verified. Idle follows your cursor, Napping blows a bubble when it stays quiet, Waking up is when the bubble pops, Music puts headphones on between naps. Waiting asks you first, Paused is amber and still, Error shakes once with a plain message." width="740">
+    <img src="assets/mino-app-states-light.png" alt="The Mino companion in eleven states. Listening smiles and nods along, Thinking looks up and shimmers, Working flies and leaves a trail, Done has landed and verified. Idle follows your cursor, Napping blows a bubble when it stays quiet, Waking up is when the bubble pops, Music puts headphones on between naps. Waiting asks you first, Paused shuts its eyes and stays still, Error shakes once with a plain message." width="740">
   </picture>
 </p>
 
@@ -469,7 +472,7 @@ hold mouse [left|right|middle] | release mouse
 inspect X Y W H     say "short spoken reply"                done "summary"
 task add "..." | task activate ID | task done ID | note "..."
 point "Click the \"Apply\" button"   (pointer lane, when configured)
-press #N            type #N "text"      focus #N             (accessibility element N)
+press #N            type #N "text"      focus #N             (accessibility element N; on a Mac, type #N replaces what a one-line field holds)
 open "Safari"       open "Downloads"                        (open an app or a folder)
 open "https://example.com"   open "mailto:hello@example.com"  (Mac app, web page or mail draft)
 point X Y ["label"] | point #N ["label"]                     (Guide mode: show, never act)
@@ -493,7 +496,7 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
 | neeche scroll karo, thoda upar, ek page neeche | the matching `scroll` |
 | wapas jao, aage jao, refresh karo, naya tab kholo, agla tab, pichla tab | back, forward, reload, new tab, next tab, previous tab |
-| zoom in karo, undo karo, enter dabao, click karo | the matching key press or click |
+| zoom in karo, undo karo, enter dabao, enter karo, click karo | the matching key press or click |
 | phir se, thoda aur | again, a little more |
 
 The Hindi and Hinglish phrases work in Latin or Devanagari letters. "ruko", "bas" and "cancel karo" stop Mino, like "stop".
@@ -513,18 +516,18 @@ The Windows and Linux previews do the same in the terminal. A run with `--text` 
 | What | Whole screen (default) | Private mode (one app) |
 |---|---|---|
 | Screen frames | Every window on the display you use | That app's windows only, the rest black |
-| Voice | While you hold the talk shortcut (⌃Space by default), or always while Live is on | Same |
+| Voice | While you hold the talk shortcut (⌃Space by default), your answer after Mino asks something out loud, or always while Live is on | Same |
 | Accessibility text | The app being acted on; never password fields | That app only; never password fields |
 
 | Who gets it | What | How often |
 |---|---|---|
-| Your model (OpenRouter, OpenAI, Anthropic, Google, DeepSeek) | Newest frame, task, accessibility text, your notes for the app in use | Once per planning turn |
+| Your model (OpenRouter, OpenAI, Anthropic, Google, DeepSeek) | Newest frame, task, accessibility text (with the texts of up to six pages it read before in the same task), your notes for the app in use | Once per planning turn, and each time Mino checks whether a task is done |
 | Live model (Google by default, or OpenAI) | Voice and screen | While Live is on: about 1 frame a second while you talk |
 | DeepSeek, if it is your model, no OpenAI key is saved and no speech model on this Mac is selected | Push-to-talk audio | Per push to talk |
 | Google, if Gemini is your model, no OpenAI key is saved and no speech model on this Mac is downloaded | Push-to-talk audio | Per push to talk |
 | OpenAI, if its key is saved | Push-to-talk audio, unless a speech model on this Mac is selected; the action and frame for the safety check | Per push to talk; per click or typed text |
 
-With "Start before I let go of the keys" on (Settings > Voice), a company that gets your push-to-talk audio can get it up to 3 extra times per push, each time you pause.
+A spoken answer to Mino's question goes to the same company as push-to-talk audio. With "Start before I let go of the keys" on (Settings > Voice), a company that gets your push-to-talk audio can get it up to 3 extra times per push, each time you pause.
 
 A local model keeps it all on your Mac. Settings > Privacy switches between the whole screen and Private mode.
 
@@ -534,7 +537,8 @@ Mino acts for you and stays out of your way, and you can always stop it:
 
 - **Background by default in the app.** It acts in your apps while your pointer stays put. Dry-run (plans, posts nothing) and Drive (real mouse and keyboard, its own opt-in in Settings) are one click away. The command line stays dry-run unless you pass `--live` and confirm.
 - **Asks only before what you cannot undo.** Sending a message or email, deleting, purchases and payments, and entering credentials ask first, and so do quitting an app and closing a window or tab. Settings > Safety turns these confirmations off; quitting an app and closing a window or tab still ask.
-- **You decide what it may do alone.** In Settings > Safety, **Press Enter by itself** (on) lets it finish a search, an address or a form without asking; Enter still asks in a message box, in a terminal and in a password or payment field. **Send messages by itself** (off) also lets messages, replies and posts go out; anything about money still asks. A question waits 15 seconds by default, and no answer means no.
+- **It asks out loud.** When spoken replies are on, Mino says the question, opens the microphone for your answer and does the step only on a plain yes. Anything else is asked again, and no answer means no. The answer is never taken as a new request. Voices near you can answer too: turn it off in Settings > Safety (**Ask out loud, and listen for my yes or no**) and the card's buttons, or Esc for no, answer.
+- **You decide what it may do alone.** In Settings > Safety, **Press Enter by itself** (on) lets it finish a search, an address or a form without asking, and close the browser tab you told it to close; Enter still asks in a message box, in a terminal and in a password or payment field. **Send messages by itself** (off) also lets messages, replies and posts go out; anything about money still asks. A question waits 15 seconds by default, and no answer means no.
 - **Esc twice stops everything.** Press it twice within one second; held keys are released. `--live` refuses to start if it cannot listen for this.
 - **Your input wins.** In the CLI and in the app's Drive and Dry-run modes, moving the mouse or typing stops the agent. In Background mode you keep working in other apps while it acts, and Esc twice still stops it. With a gamepad, head pointer or other assistive pointer, set Settings > Safety > Pointer tolerance to Assistive: pointer drift no longer counts as taking over, while a deliberate move, a click or a key still does.
 - **Passwords stay out.** Password and secure field values are never read or sent.
@@ -558,7 +562,7 @@ ollama = "http://127.0.0.1:12345/v1"
 
 Replace the example URL with your gateway URL; for a gateway on another host, use HTTPS. The key goes only to that address, and `openai-compatible:<model>` keeps its own `OPENAI_COMPATIBLE_API_KEY`. To read the key from another variable, name it under `[keys]`, for example `ollama = "OPENAI_COMPATIBLE_API_KEY"`. The brain Mino.app starts gets only the keys saved in the app, which has no Ollama key field yet: use a brain you start yourself and turn off "Start the brain automatically" in Settings > Brain.
 
-**What leaves my Mac?** Your whole screen while Mino runs (or one app's windows in Private mode), your voice while you hold the talk shortcut (⌃Space by default) or while Live is on, and the text of the app you are using, sent to the providers you picked. See [What leaves your computer](#what-leaves-your-computer). There is no telemetry. Pick a local model if nothing should leave the machine.
+**What leaves my Mac?** Your whole screen while Mino runs (or one app's windows in Private mode), your voice while you hold the talk shortcut (⌃Space by default), when you answer a question Mino asked out loud, or while Live is on, and the text of the app you are using, sent to the providers you picked. See [What leaves your computer](#what-leaves-your-computer). There is no telemetry. Pick a local model if nothing should leave the machine.
 
 **Will it take over my mouse?** Only in Drive mode, which you have to allow in Settings. Dry-run posts nothing, and Background acts in your apps while your pointer stays put. Esc twice stops everything in every mode.
 

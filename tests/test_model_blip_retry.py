@@ -68,17 +68,29 @@ def test_retry_after_is_honoured_up_to_five_seconds():
     assert parse_retry_after(None) is None
 
 
-def test_two_blips_in_a_row_stop_with_a_next_step():
-    result, provider, backend, waits = run(
-        ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
-        ProviderError("HTTP 429 from api.example.com: rate limited", status=429),
-        'click 1 1\ndone "never"\n',
-    )
-    assert len(provider.calls) == 2, "one retry, never a second"
+def test_a_busy_spell_is_waited_out():
+    """Gemini is busy for some seconds at a time; one retry ended the task."""
+    busy = ProviderError("HTTP 503 from x", status=503)
+    result, provider, backend, waits = run(busy, busy, busy, "click 1 1\n", max_turns=1)
+    assert len(provider.calls) == 4 and _clicks(backend) == 1
+    assert waits == [1.0, 2.0, 4.0] and result.status != "error"
+
+
+def test_a_model_that_never_answers_is_not_waited_for_three_more_times():
+    late = httpx.ReadTimeout("timed out", request=REQ)
+    result, provider, _, waits = run(late, late, 'done "never"\n')
+    assert len(provider.calls) == 2 and waits == [1.0]
+    assert result.status == "error" and "after one retry" in result.error
+
+
+def test_blips_without_end_stop_with_a_next_step():
+    limited = ProviderError("HTTP 429 from api.example.com: rate limited", status=429)
+    result, provider, backend, waits = run(*[limited] * 4, 'click 1 1\ndone "never"\n')
+    assert len(provider.calls) == 4, "three retries, never a fourth"
     assert _clicks(backend) == 0
     assert result.status == "error"
     assert result.error.startswith("Wait a minute or pick another model.")
-    assert "after one retry" in result.error and "HTTP 429" in result.error
+    assert "after 3 retries" in result.error and "HTTP 429" in result.error
 
 
 @pytest.mark.parametrize(
@@ -102,17 +114,21 @@ def test_a_refused_key_says_where_to_fix_it():
     assert "after one retry" not in result.error
 
 
-def test_never_again_once_a_line_of_the_turn_went_out():
+def test_a_reply_that_breaks_off_goes_on_from_the_new_screen():
+    """Seen with Gemini: 503 inside the reply, after its first line. The line
+    runs once, and the task goes on with the next turn instead of ending."""
     result, provider, backend, waits = run(
-        ["click 100 200\n", ProviderError("HTTP 503 from x", status=503)], 'click 100 200\ndone "twice"\n'
+        ["click 100 200\n", "click 30", ProviderError("HTTP 503 from x", status=503)], 'done "ok"\n'
     )
-    assert len(provider.calls) == 1, "a line of the turn was handed on: planning again could repeat it"
-    # Handed to the dispatcher, but the failed stream cancels it before the
-    # click is posted (the fake fails on the very next chunk). It still counts
-    # as gone: no second plan of this turn.
-    assert _clicks(backend) == 0
-    assert waits == []
-    assert result.status == "error" and result.error.startswith("Try again in a minute")
+    assert _clicks(backend) == 1, "the whole line ran, the half one did not"
+    assert [turn_of(c) for c in provider.calls][:2] == ["Turn 1 of 4", "Turn 2 of 4"]
+    assert "Your last reply broke off half way" in provider.calls[1]["messages"][1].content
+    assert waits == [] and result.status == "done", result.error
+
+
+def test_a_reply_that_fails_for_good_still_ends_the_task():
+    result, provider, _, waits = run(["click 100 200\n", ProviderError("HTTP 401 from x", status=401)], 'done "ok"\n')
+    assert len(provider.calls) == 1 and waits == [] and result.status == "error"
 
 
 def test_a_stop_during_the_wait_ends_the_task_without_planning_again():

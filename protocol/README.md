@@ -57,6 +57,9 @@ on one side and not here fails the tests.
   `session.created.screen_elements == true`, then lists only what shows of the
   app in front: no element another window covers. Secure text fields and
   everything under them are never read or listed, in either case.
+- Frames are at most 1280 px on the long edge, or `session.created.frame_max_edge`
+  when the brain sends it (a planner that takes the detail). Coordinates are
+  always pixels of the frame they were read from.
 - In Private mode another app's name never goes to the brain
   (`client.state.frontmost_app` is the target's name or null).
 - What a Background `open` opens stays behind the window in front when the
@@ -67,6 +70,16 @@ on one side and not here fails the tests.
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.
 - A client without UI denies every `confirm.request`.
+- A client that advertises `ask.question` gets the step in plain words
+  (`confirm.request.question`: `text` to show, `say` to speak). It may ask it
+  out loud. Then it sends the recorded answer as one whole utterance, then `input.audio.end` with that
+  `confirm_id` (or its own transcript: `input.text.append` with `spoken` and
+  `confirm_id`). While Live is on, `input.audio.start` with the `confirm_id` goes
+  first: the audio up to `input.audio.end` is then the answer and not heard by the
+  Live model. The client keeps the microphone from the Live model while it asks
+  and listens. The brain reads the answer and sends `confirm.heard`; the client then
+  answers with `confirm.reply`, or asks again when it was `unclear`. Such a
+  recording never starts a task, and silence is never an answer.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
 ## Saved routines

@@ -1,4 +1,5 @@
 import AppKit
+import MinoCore
 import SwiftUI
 
 /// A self-contained backdrop for overlay demos and screenshots: an Altitude
@@ -57,20 +58,61 @@ public final class DemoCard: ObservableObject {
     public init() {}
 }
 
-/// A risky step waiting for the user: the stage, the amber companion on the
-/// Search button and the countdown pill. A still picture for the README.
+/// A critical step waiting for the user: the stage, the companion on the
+/// button, and its question. A still picture for the README.
 public struct ConfirmSceneView: View {
     let card = DemoCard()
+    public static let question = ConfirmRequest.Question(lang: "en", text: "Should I press Enter?", say: "Should I press Enter?")
     public init() { card.query = "Jev" }
     public var body: some View {
         ZStack(alignment: .topLeading) {
             DemoStageView(card: card)
-            BuddyView(state: .waiting).position(x: 316 - 3 + 14, y: 152 - 3 + 14)
-            ConfirmPill(summary: "Press Search", remaining: 30, total: 30, onApprove: { _ in }, onCancel: {})
+            BuddyView(state: .waiting, ask: .listening, size: 56).position(x: 316 - 6 + 28, y: 152 - 6 + 28)
+            ConfirmPill(summary: "press return", remaining: 12, total: 15, question: Self.question, phase: .listening,
+                        onApprove: { _ in }, onCancel: {})
                 .environment(\.colorScheme, .light)
-                .position(x: 329, y: 152 + 13 + Theme.Buddy.pillGap + 17)
+                .position(x: 342, y: 152 + 26 + Theme.Buddy.pillGap + 12 + 27)
         }
         .frame(width: 600, height: 360)
+    }
+}
+
+/// A whole screen while Mino works: the lit edges, the companion at the step
+/// and what it does. Drawn offscreen, for pictures and checks.
+public struct TaskSceneView: View {
+    public enum Moment: CaseIterable, Sendable { case working, asking, edge }
+    let model = BuddyModel()
+    let moment: Moment
+    public static let size = CGSize(width: 1200, height: 750)
+
+    public init(_ moment: Moment) {
+        self.moment = moment
+        model.followPointer = false
+        let at = moment == .edge ? CGPoint(x: 1130, y: 690) : CGPoint(x: 590, y: 330)
+        model.set(state: .working)
+        model.fly(to: at)
+        if moment == .working {
+            model.doing("Typing “University of People”")
+        } else {
+            model.requestConfirm(id: "scene", summary: "press cmd+w", countdown: 15,
+                                 question: .init(lang: "hi", text: "Kya main yeh tab band kar doon?", say: ""))
+            model.setAsk(moment == .edge ? .asking : .listening)
+        }
+        let t = BuddyModel.now
+        for i in 1...200 { model.advance(pointer: .zero, now: t + Double(i) / 60) }
+    }
+
+    public var body: some View {
+        ZStack {
+            DemoStageView(card: DemoCard())
+            if let glow = EdgeGlowView.image {
+                Image(decorative: glow, scale: 1)
+                    .resizable(capInsets: .init(top: 84, leading: 84, bottom: 84, trailing: 84), resizingMode: .stretch)
+                    .opacity(moment == .working ? 1 : EdgeGlow.still)
+            }
+            OverlayRootView(model: model, origin: .zero, size: Self.size)
+        }
+        .frame(width: Self.size.width, height: Self.size.height)
     }
 }
 
@@ -96,7 +138,7 @@ public struct BuddySheetView: View {
         ],
         [
             Tile(state: .waiting, title: "Waiting", note: "Asks you first", pill: "Waiting for you"),
-            Tile(state: .paused, title: "Paused", note: "Amber and still", pill: "Paused"),
+            Tile(state: .paused, title: "Paused", note: "Eyes shut, still", pill: "Paused"),
             Tile(state: .error, title: "Error", note: "One shake, plain words", pill: "Can't find it"),
         ],
     ]

@@ -162,7 +162,12 @@ class OpenAITranscription:
 
 
 class GeminiTranscription:
-    _PROMPT = "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
+    _PROMPT = (
+        "Transcribe this audio verbatim. It is a short spoken request to Mino, an assistant that operates this "
+        "computer. Write the words in the language they are spoken in and never translate. Names of apps, websites "
+        "and buttons, such as YouTube, Gmail, Login or Enter, stay in English letters. "
+        "Return only the spoken words, or an empty string if there is no speech."
+    )
     # A long request in Hindi takes several times the tokens of the same one
     # in English: 256 cut it off in the middle.
     MAX_TOKENS = 2048
@@ -179,7 +184,13 @@ class GeminiTranscription:
     def prompt(self) -> str:
         if not self.language:
             return self._PROMPT
-        return f"The speaker uses {language_name(self.language)}. " + self._PROMPT
+        # A preference, not a fact: told that a speaker "uses English", the
+        # model wrote Hindi and Hinglish requests down as English words that
+        # sound alike, and Mino then did something else.
+        return (
+            f"The speaker mostly uses {language_name(self.language)} and may mix in or switch to another language, "
+            "such as Hindi. " + self._PROMPT
+        )
 
     @property
     def key_missing(self) -> bool:

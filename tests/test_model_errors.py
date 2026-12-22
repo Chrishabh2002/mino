@@ -170,12 +170,12 @@ def run_failing(monkeypatch, provider_fails):
 def test_brain_names_the_model_when_its_call_fails(monkeypatch):
     result = run_failing(monkeypatch, provider_fails=True)
     assert result.status == "error" and result.failed_model == "fake:scripted"
-    # A connection error is a blip: planned once more (a model failure says what to do next), then
+    # A connection error is a blip: planned again (a model failure says what to do next), then
     # the error leads with the next step.
     detail = "ConnectError: refused, key [redacted] (llm.example)"
     assert (
         result.error
-        == f"Check your connection or proxy, then try again. (the model call failed after one retry: {detail})"
+        == f"Check your connection or proxy, then try again. (the model call failed after 3 retries: {detail})"
     )
     message = failure_message(result)
     assert message == f"Model call failed (fake:scripted): {result.error}"

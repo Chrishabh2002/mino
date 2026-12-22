@@ -39,6 +39,7 @@ from dataclasses import dataclass
 
 from . import hinglish, sites
 from .act.keys import parse_combo
+from .capture.gate import fit_size
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
@@ -396,6 +397,8 @@ def match(
         shortcut = "cmd" if resolve_platform(platform) == "macos" else "control"  # ctrl on Windows and Linux
         return Intent("press", keys=(shortcut, "=") if m.group(1) == "in" else (shortcut, "-"))
 
+    if verb == "hit" and re.fullmatch(r"(?:the\s+)?(?:enter|return)(?:\s+key)?", rest, re.I):
+        verb = "press"
     if verb == "press" and rest:
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
         chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
@@ -448,6 +451,9 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "scroll":
         dy = intent.dy
         if intent.pages:
+            # The scroll unit does not follow the picture's sharpness: a page
+            # is the same distance in a 1920 px frame as in a 1280 px one.
+            height = fit_size(width, height, 1280)[1]
             dy = int(math.copysign(max(NOTCH_PX, round(abs(intent.pages) * height * PAGE_FRACTION)), intent.pages))
         return [f"scroll {x} {y} {intent.dx} {dy}"]
     if k == "repeat":

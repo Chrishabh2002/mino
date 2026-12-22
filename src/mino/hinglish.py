@@ -19,7 +19,7 @@ button below) returns None and goes to the model.
     naya tab kholo | agla tab | pichla tab             -> new tab | next tab | previous tab
     undo karo | zoom in karo | zoom karo               -> undo | zoom in
     click karo | yahan double click karo               -> click | double click
-    enter dabao | cmd s dabao                          -> press enter | press cmd s
+    enter dabao, enter karo | cmd s dabao              -> press enter | press cmd s
     phir se | ek baar aur | thoda aur                  -> again | a little more
 """
 
@@ -165,6 +165,12 @@ _CLICK = re.compile(
     rf"{_any('click|klik|clik|क्लिक')}\s+{_DO}(?:\s+{_HERE})?$"
 )
 _KEY = re.compile(rf"^(?P<key>.+?)(?:\s+(?:{_any('key|की')}))?(?:\s+{_any('ko|को')})?\s+{_PRESS}$")
+# "enter karo", "enter maro", or only "enter": Mino presses it. "return karo"
+# may be about a parcel, so that one needs "dabao".
+_ENTER = re.compile(
+    rf"^{_any('enter|एंटर|इंटर')}(?:\s+{_any('key|की')})?(?:\s+{_any('ko|को')})?"
+    rf"(?:\s+(?:{_DO}|{_any('maro|mar do|maar do|maaro|मारो|मार दो')}))?$"
+)
 # English already: the grammar in instant.py knows more of these ("scroll down 5").
 _ENGLISH = re.compile(r"^(?:scroll|page)\s+(?:up|down)$")
 _TRIM = re.compile(rf"^(?:{_FILLER}[\s,]+)+|(?:[\s,]+{_FILLER})+$")
@@ -193,6 +199,8 @@ def to_english(text: str) -> str | None:
         return f"scroll {way}" + (" a bit" if m["little"] else " a lot" if m["lot"] else "")
     if m := _CLICK.match(s):
         return "double click" if m["double"] else "right click" if m["right"] else "click"
+    if _ENTER.match(s):
+        return "press enter"
     if m := _KEY.match(s):
         key = m["key"]
         if key in _KEYS:

@@ -13,6 +13,8 @@ public struct ElementSnapshot: Equatable, Sendable {
     public var frame: [Double]
     public var enabled: Bool
     public var pid: Int32
+    /// No other element in its table has this role and name.
+    public var alone = false
 
     public init(role: String, name: String, frame: [Double], enabled: Bool, pid: Int32) {
         self.role = role
@@ -31,6 +33,11 @@ public struct ElementSnapshot: Equatable, Sendable {
 public enum ElementCheck {
     /// Frames may differ by this much (points) from rounding alone.
     public static let tolerance = 1.0
+    /// How far (points) the only element of its name may have moved: an error
+    /// line above pushes "Next" down, a digit makes the next part of a date
+    /// shift. It is pressed where it is now. One of several with the same name
+    /// ("Edit" in every row) must not have moved at all: a list reuses them.
+    public static let drift = 60.0
 
     /// nil when `now` is still the element the table listed; otherwise why
     /// not (the client reports any of these as `stale_target`).
@@ -40,6 +47,11 @@ public enum ElementCheck {
         if now.role != then.role { return "role changed" }
         if now.name != then.name { return "label changed" }
         guard now.frame.count == 4, then.frame.count == 4 else { return "frame unknown" }
+        guard !then.alone else {
+            let near = (0..<2).allSatisfy { abs(now.frame[$0] - then.frame[$0]) <= drift }
+            let alike = (2..<4).allSatisfy { abs(now.frame[$0] - then.frame[$0]) <= max(tolerance, then.frame[$0] / 2) }
+            return near && alike ? nil : "frame changed"
+        }
         for i in 0..<4 where abs(now.frame[i] - then.frame[i]) > tolerance { return "frame changed" }
         return nil
     }
@@ -74,13 +86,22 @@ public enum ElementOrdering {
         func group(_ e: ElementEntry<Ref>) -> Int {
             (e.info.layer == nil ? 3 : 0) + (e.actionable ? (e.snapshot.enabled ? 0 : 1) : 2)
         }
+        // A web table hands out its cells by row, by column and by header:
+        // the same button three times, and a third of the list used up.
+        var seen = Set<[String]>()
+        let items = items.filter { e in
+            let i = e.info
+            return seen.insert([e.snapshot.role, e.snapshot.name, i.value ?? "", i.layer ?? "", "\(i.x),\(i.y),\(i.w),\(i.h)"]).inserted
+        }
         let sorted = items.enumerated().sorted { a, b in
             let ka = (group(a.element), a.element.info.y / 8, a.element.info.x, a.offset)
             let kb = (group(b.element), b.element.info.y / 8, b.element.info.x, b.offset)
             return ka < kb
         }.map(\.element)
         var out = Array(sorted.prefix(max(0, limit)))
+        let named = Dictionary(items.map { ([$0.snapshot.role, $0.snapshot.name], 1) }, uniquingKeysWith: +)
         for i in out.indices {
+            out[i].snapshot.alone = !out[i].snapshot.name.isEmpty && named[[out[i].snapshot.role, out[i].snapshot.name]] == 1
             out[i].info.n = i + 1
             out[i].info.enabled = out[i].snapshot.enabled ? nil : false
         }

@@ -22,6 +22,7 @@ from mino.decide import base as q
 from mino.decide.fake import FakeDecider
 from mino.decide.local import LocalDecider
 from mino.providers.fake import FakeProvider
+from mino.elements import parse_table
 from mino.safety.gate import SafetyGate, opened_name
 from mino.server.dispatch import DRIVE_RECOVERIES, RECOVERY_HINTS, WireGate, recoverable
 from mino.server.session import Session
@@ -343,3 +344,90 @@ def test_a_message_asks_once_unless_the_user_lets_it_go_out(monkeypatch):
     assert ran == ['type "kal milte hain"', "press return"] and len(asked) == 1
     ran, asked = asyncio.run(task(monkeypatch, job, SAY, "WhatsApp", auto_return=True, auto_send=True))
     assert ran == ['type "kal milte hain"', "press return"] and not asked
+
+
+def test_enter_said_by_the_user_is_pressed_without_asking_back(monkeypatch):
+    """ "Press Enter" is the request itself: Mino asking "should I press
+    Enter?" would only repeat it."""
+    for app in ("WhatsApp", "Terminal", "Google Chrome"):
+        ran, asked = asyncio.run(task(monkeypatch, "enter karo", "", app, auto_return=True))
+        assert ran == ["press return"] and not asked, app
+    # The switch off, or an Enter only the planner thought of: it asks.
+    ran, asked = asyncio.run(task(monkeypatch, "enter karo", "", "WhatsApp"))
+    assert not ran and len(asked) == 1
+    ran, asked = asyncio.run(task(monkeypatch, "enter wala button dekho", SAY, "WhatsApp", auto_return=True))
+    assert "press return" not in ran and len(asked) == 1
+
+
+@pytest.mark.parametrize("targets", [[PASSWORD], [CARD], [DELETE], [SUBMIT]])
+def test_a_said_enter_still_asks_before_deleting_paying_or_signing_in(targets):
+    gate = SafetyGate(LocalDecider(), platform="macos", auto_return=True)
+    gate.said_return = True
+    cmd = parse_line("press return")
+    assert asyncio.run(gate.assess(cmd, context="enter karo", targets=targets)).action == "confirm"
+    for fine in ([MESSAGE], [SHELL], [COMMENT], []):
+        assert asyncio.run(gate.assess(cmd, context="enter karo", targets=fine)).action == "allow", fine
+
+
+def test_only_the_users_own_enter_counts():
+    """A task Live or an MCP client starts with the same words still asks."""
+
+    async def run(user):
+        async with client("drive", drive_consent=True, platform="macos", auto_return=True) as (ws, s):
+            s.cfg.decider = "local"
+            await send(ws, "client.state", frontmost_app="WhatsApp")
+            await asyncio.sleep(0.05)
+            await s.start("press enter", user=user)
+            async with asyncio.timeout(5):
+                while True:
+                    event = json.loads(await ws.recv())
+                    if event["type"] in ("confirm.request", "computer.commands"):
+                        return event["type"]
+
+    assert asyncio.run(run(True)) == "computer.commands"
+    assert asyncio.run(run(False)) == "confirm.request"
+
+
+LOGIN = el("AXLink", "Login")
+
+
+def login_click(*shown, line="click 10 10", targets=(LOGIN,), no_password=True, auto_return=True):
+    """The verdict on a click while these controls are on the screen."""
+    s = Session(Config(decider="local"))
+    try:
+        s.auto_return = auto_return
+        listed = [dict(e, n=i + 1, x=i * 40, y=4, w=30, h=16) for i, e in enumerate(shown)]
+        data = dict(table="t1", frame_seq=1, frame=[640, 480], elements=listed)
+        if no_password is not None:
+            data["no_password"] = no_password
+        s.elements.put(parse_table(data))
+        gate = WireGate(s, LocalDecider())
+        return asyncio.run(gate.assess(parse_line(line), context="uopeople portal login karo", targets=list(targets)))
+    finally:
+        s.tasks.close()
+
+
+@pytest.mark.parametrize("name", ["Login", "Log in", "LOG IN", "Sign in", "Sign-in", "लॉगिन", "साइन इन"])
+def test_opening_the_sign_in_page_is_ordinary_work(name):
+    """The user's screenshot: "Should I click Login?" for a link in a menu."""
+    link = el("AXLink", name)
+    assert login_click(el("AXLink", "About"), link, SEARCH, targets=[link]).action == "allow"
+
+
+@pytest.mark.parametrize(
+    "shown, kw",
+    [
+        ([LOGIN], {"no_password": None}),  # the client saw a password field, or could not read everything
+        ([LOGIN], {"no_password": "yes"}),
+        ([LOGIN, el("AXTextField", "Password")], {}),  # shown in the clear
+        ([el("AXLink", "About")], {}),  # no longer on the screen
+        ([LOGIN], {"line": "right_click 10 10"}),
+        ([LOGIN], {"auto_return": False}),
+        ([el("AXButton", "Sign in with Google")], {"targets": [el("AXButton", "Sign in with Google")]}),
+        ([el("AXButton", "Login and pay")], {"targets": [el("AXButton", "Login and pay")]}),
+        ([LOGIN], {"targets": [LOGIN, DELETE]}),
+        ([dict(LOGIN, dialog="Sign in to continue")], {"targets": [dict(LOGIN, dialog="Sign in to continue")]}),
+    ],
+)
+def test_a_login_button_that_may_send_a_password_asks(shown, kw):
+    assert login_click(*shown, **kw).action == "confirm"

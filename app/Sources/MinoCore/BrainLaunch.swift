@@ -104,9 +104,23 @@ public enum BrainLaunch {
         for (k, v) in given { env[k] = v }
         if let ownerToken { env[ownerTokenEnv] = ownerToken }
         env["MINO_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
+        env[refusedKeysEnv] = keys.filter { $0.value.isEmpty }.keys.sorted().joined(separator: ",")
         env["MINO_EXIT_WITH_APP"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         return env
+    }
+
+    /// Names of keys that are saved but that macOS did not let the app read
+    /// (the user chose Deny, closed its window, or the Keychain stayed
+    /// locked). The brain then says that, not "no key saved".
+    public static let refusedKeysEnv = "MINO_APP_KEYS_REFUSED"
+
+    /// `read`, with an empty value for each of `accounts` that is `saved` but
+    /// was not read: `childEnvironment` names those as refused.
+    public static func markRefused(_ read: [String: String], accounts: [String], saved: [String]) -> [String: String] {
+        var out = read
+        for a in accounts where saved.contains(a) && (out[a] ?? "").isEmpty { out[a] = "" }
+        return out
     }
 
     /// The brain reads its owner token from here once at start and removes
@@ -154,6 +168,9 @@ public enum BrainLaunch {
             + "could not start. Quit one of them (to see which: lsof -nP -iTCP:\(port) -sTCP:LISTEN), "
             + "or set another port in Settings > Brain."
     }
+
+    /// While macOS asks the user whether Mino may read its saved key.
+    public static let keyWaitNote = "macOS is asking to use your saved key. Choose Always Allow and it will not ask again for this version."
 
     /// What the app says when auto-start is on but the brain it started is
     /// not there to prove itself; it opens no session then.
@@ -379,7 +396,7 @@ public enum BrainLaunch {
         /// Shown in Settings > Voice; English names, codes as Whisper takes them.
         public static let languages: [(code: String, name: String)] = [
             ("", "Detect automatically"), ("en", "English"), ("es", "Spanish"), ("fr", "French"),
-            ("de", "German"), ("pt", "Portuguese (Brazil)"), ("ar", "Arabic"), ("hi", "Hindi"),
+            ("de", "German"), ("pt", "Portuguese (Brazil)"), ("ar", "Arabic"), ("hi", "Hindi / Hinglish"),
             ("zh", "Chinese"), ("ja", "Japanese"), ("ko", "Korean"), ("ru", "Russian"),
         ]
 

@@ -33,6 +33,10 @@ RISKY = re.compile(
     r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order))\b",
     re.I,
 )
+# A control called nothing but this (fullmatch). It opens the sign-in page, or
+# signs in when a password is on the screen: the gate tells which
+# (opens_sign_in). "Sign in with Google" is not one: it can sign in at once.
+SIGN_IN = re.compile(r"\W*(?:log[\s-]*in|sign[\s-]*in|लॉग[\s-]*इन|लॉगिन|साइन[\s-]*इन)\W*", re.I)
 # Button names that back out of a dialog. A button in a dialog whose text is
 # risky ("Delete Report 12? This cannot be undone.") asks unless it is one of
 # these; a name that is itself risky ("Cancel subscription") still asks.

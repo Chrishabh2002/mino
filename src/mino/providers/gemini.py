@@ -36,12 +36,28 @@ def default_thinking(model: str) -> dict | None:
     return {"thinkingLevel": "minimal"}
 
 
+def thinking_for(model: str, effort: str) -> dict | None:
+    """The thinking setting for a planner step ("step") or a step after a
+    mistake ("hard"): one level above the fastest. At `minimal`, which is no
+    thinking at all on a small model, it picked the wrong control and never
+    noticed. None leaves the model at its own default (Pro models, which
+    think on their own)."""
+    base = default_thinking(model)
+    if base is None:
+        return None
+    if "thinkingBudget" in base:
+        return {"thinkingBudget": 512 if effort == "step" else 2048}
+    return {"thinkingLevel": "low" if effort == "step" else "medium"}
+
+
 # Gemini counts thinking tokens against maxOutputTokens: gemini-4-hydrogen at
 # thinkingLevel low spent 53 to 183 of them on one planner turn, and with a
 # budget below that it returned no text (finishReason MAX_TOKENS). A model
 # that may think gets this much room on top of the turn's own max_tokens;
 # unused room costs nothing.
 THINKING_HEADROOM = 2048
+# The same for `medium`, which spends several times as much.
+HARD_HEADROOM = 8192
 # The lowest output cap among current models (gemini-4-argon and -carbon).
 MAX_OUTPUT_CAP = 32768
 
@@ -52,10 +68,36 @@ def output_budget(max_tokens: int, thinking: dict | None) -> int:
     may think, at the level asked or at its own default."""
     if thinking and (thinking.get("thinkingBudget") == 0 or thinking.get("thinkingLevel") == "minimal"):
         return max_tokens
-    return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
+    room = HARD_HEADROOM if thinking and thinking.get("thinkingLevel") in ("medium", "high") else THINKING_HEADROOM
+    return max(max_tokens, min(max_tokens + room, MAX_OUTPUT_CAP))
 
 
-def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
+# The long edge of the screenshots a model that takes fine detail gets. A 16 px
+# icon of a 1920 px screen is 10 blurred pixels at the usual 1280.
+DETAIL_EDGE = 1920
+# Twice the image tokens of the default (2240 against 1120): Google recommends
+# this level for computer use. Per image only, Gemini 3 and newer
+# (aistudio.google.com/docs/media-resolution).
+FINE_DETAIL = {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}
+
+
+def takes_fine_detail(model: str) -> bool:
+    """This model accepts `mediaResolution` per image."""
+    m = re.match(r"(?:models/)?gemini-(\d+)", model)
+    return m is not None and int(m.group(1)) >= 3
+
+
+def _image_part(f: Frame, detail: bool) -> dict:
+    part: dict = {"inline_data": {"mime_type": f.mime, "data": f.b64()}}
+    # A zoom is already enlarged: the default level reads it fine.
+    if detail and not f.label.startswith("inspect"):
+        part["mediaResolution"] = dict(FINE_DETAIL)
+    return part
+
+
+def build_payload(
+    messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None, detail: bool = False
+) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
     for m in messages:
@@ -66,7 +108,7 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
     if images:
         if not contents or contents[-1]["role"] != "user":
             contents.append({"role": "user", "parts": []})
-        parts = [{"inline_data": {"mime_type": f.mime, "data": f.b64()}} for f in images]
+        parts = [_image_part(f, detail) for f in images]
         contents[-1]["parts"] = parts + contents[-1]["parts"]
     gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking), "temperature": 0.2}
     if thinking:
@@ -77,13 +119,35 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
     return payload
 
 
-def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
-    """Retry a bad request once, reusing the frames encoded for this turn."""
+def _setting_refused(exc: ProviderError) -> bool:
+    """A 400 that may be about a setting of the request. Not one about the
+    key: no setting helps there."""
     # Only the prefix comes from the HTTP status. The error body or an SSE
     # error on a successful response can also mention "HTTP 400".
-    if not str(exc).startswith("HTTP 400 from "):
+    text = str(exc)
+    return text.startswith("HTTP 400 from ") and not re.search(r"api.?key", text, re.I)
+
+
+def _lower_thinking_for_retry(payload: dict, exc: ProviderError, base: dict | None, max_tokens: int) -> bool:
+    """A model that refuses the raised level gets its fastest one back, not
+    its own default, which can think for many seconds."""
+    gen = payload["generationConfig"]
+    if not base or gen.get("thinkingConfig") in (None, base) or not _setting_refused(exc):
         return False
-    return payload["generationConfig"].pop("thinkingConfig", None) is not None
+    gen["thinkingConfig"] = dict(base)
+    gen["maxOutputTokens"] = output_budget(max_tokens, base)
+    return True
+
+
+def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
+    """Retry a bad request once, reusing the frames encoded for this turn."""
+    return _setting_refused(exc) and payload["generationConfig"].pop("thinkingConfig", None) is not None
+
+
+def _drop_detail_for_retry(payload: dict, exc: ProviderError) -> bool:
+    """The same for the image detail level, for a model that refuses it."""
+    parts = [p for c in payload["contents"] for p in c["parts"]] if _setting_refused(exc) else []
+    return any([p.pop("mediaResolution", None) is not None for p in parts])
 
 
 class GeminiProvider:
@@ -100,7 +164,16 @@ class GeminiProvider:
         self.base_url = base_url
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
+        # The setting a refused raise goes back to, and whether think() may
+        # still raise it (not after the caller fixed it or the model refused).
+        self._base_thinking = self.thinking
+        self._may_think = thinking == "auto"
+        self.detail = takes_fine_detail(self.model)
         self.timing = StreamTiming()
+
+    def think(self, effort: str) -> None:
+        if self._may_think:
+            self.thinking = thinking_for(self.model, effort)
 
     async def stream(
         self,
@@ -115,8 +188,10 @@ class GeminiProvider:
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
-        payload = build_payload(messages, images, max_tokens, self.thinking)
-        retried = False
+        payload = build_payload(messages, images, max_tokens, self.thinking, self.detail)
+        lowered = False  # with the fastest thinking level instead of a raised one
+        retried = False  # without the thinking setting
+        plain = False  # without the image detail level
         while True:
             yielded = False
             try:
@@ -132,7 +207,13 @@ class GeminiProvider:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
                         status = err.get("status", "unknown")
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
+                        # A busy server says so inside an HTTP 200 stream too:
+                        # with its code this is a blip like any 503, tried again.
+                        code = err.get("code")
+                        raise ProviderError(
+                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                            status=code if type(code) is int else None,
+                        )
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")
@@ -141,7 +222,7 @@ class GeminiProvider:
                                 # Any output rules out retrying the first request.
                                 # Only a nonblank reply confirms the fallback.
                                 if not yielded:
-                                    yielded = not retried or not text.isspace()
+                                    yielded = not (lowered or retried or plain) or not text.isspace()
                                 yield text
                         if cand.get("finishReason") == "MAX_TOKENS":
                             self.timing.truncated = True
@@ -149,14 +230,36 @@ class GeminiProvider:
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        self.timing.thought_tokens = usage.get("thoughtsTokenCount")
             except ProviderError as exc:
-                if not yielded and _drop_thinking_for_retry(payload, exc):
+                # One setting at a time, so a refusal of one does not cost the
+                # other: the detail level when the error names it; else the
+                # thinking setting, then the detail level instead of it, then
+                # both.
+                if yielded:
+                    raise
+                names_detail = re.search(r"media.?resolution", str(exc), re.I) is not None
+                if names_detail and _drop_detail_for_retry(payload, exc):
+                    plain = True
+                elif _lower_thinking_for_retry(payload, exc, self._base_thinking, max_tokens):
+                    lowered = True
+                elif _drop_thinking_for_retry(payload, exc):
                     retried = True
-                    self.timing = StreamTiming()
-                    continue
-                raise
+                elif _drop_detail_for_retry(payload, exc):
+                    plain = True
+                    if again := self._base_thinking if lowered else self.thinking:
+                        payload["generationConfig"]["thinkingConfig"] = dict(again)
+                        retried = False
+                else:
+                    raise
+                self.timing = StreamTiming()
+                continue
+            if lowered and yielded:
+                self.thinking, self._may_think = self._base_thinking, False
             if retried and yielded:
-                self.thinking = None
+                self.thinking, self._may_think = None, False
+            if plain and yielded:
+                self.detail = False
             self.timing.mark_done()
             return
 

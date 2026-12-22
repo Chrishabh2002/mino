@@ -84,7 +84,7 @@ enum OverlayDemo {
             at(3.0) { m.fly(to: button) }
         case "waiting":
             at(0.2) { m.fly(to: button); card.query = "Jev" }
-            at(1.4) { m.requestConfirm(id: "demo", summary: "Press Search", countdown: 30) }
+            at(1.4) { ask(m, countdown: 30) }
         case "paused":
             at(0.6) { m.setLabel("Paused") }
         case "error":
@@ -97,7 +97,7 @@ enum OverlayDemo {
             at(2.0) { m.setLabel("Thinking") }
             at(3.0) { m.setLabel("Working", detail: "Typing in Search"); m.fly(to: field) }
             at(4.4) { card.query = "Jev"; m.fly(to: button) }
-            at(5.6) { m.requestConfirm(id: "demo", summary: "Press Search", countdown: 3) }
+            at(5.6) { ask(m, countdown: 5) }
             m.onConfirm = { _, ok in
                 if ok {
                     card.result = "Results for Jev"
@@ -109,6 +109,13 @@ enum OverlayDemo {
         }
         finish(after: seconds)
         app.run()
+    }
+
+    /// The card while Mino listens for the answer. Nothing is spoken and no
+    /// microphone opens here.
+    static func ask(_ m: BuddyModel, countdown: Double) {
+        m.requestConfirm(id: "demo", summary: "press return", countdown: countdown, question: ConfirmSceneView.question)
+        m.setAsk(.listening)
     }
 
     static func window(_ rect: NSRect) -> NSPanel {

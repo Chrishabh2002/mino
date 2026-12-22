@@ -175,3 +175,7 @@ def test_missing_key_points_the_apps_brain_at_settings(monkeypatch):
     from_app = str(MissingKey("anthropic", "ANTHROPIC_API_KEY"))
     assert from_app == "No key for Anthropic. Paste it in Settings > Models."
     assert "ANTHROPIC_API_KEY" not in from_app
+    monkeypatch.setenv("MINO_APP_KEYS_REFUSED", "ANTHROPIC_API_KEY")  # saved, but the user chose Deny
+    refused = str(MissingKey("anthropic", "ANTHROPIC_API_KEY"))
+    assert "choose Always Allow" in refused and "No key" not in refused and "Paste" not in refused
+    assert str(MissingKey("openai", "OPENAI_API_KEY")) == "No key for OpenAI. Paste it in Settings > Models."

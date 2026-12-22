@@ -182,11 +182,27 @@ final class AppState: ObservableObject {
     /// counts only with `autoReturn`). Sent to the brain in session.create.
     @Published var autoReturn: Bool { didSet { defaults.set(autoReturn, forKey: "autoReturn"); captureChanged(oldValue != autoReturn) } }
     @Published var autoSend: Bool { didSet { defaults.set(autoSend, forKey: "autoSend"); captureChanged(oldValue != autoSend) } }
+    /// Ask those questions out loud and listen for the answer. nil: never
+    /// chosen, so as spoken replies are (a Mac that stays silent asks on the card).
+    @Published var askAloudChoice: Bool? {
+        didSet { defaults.set(askAloudChoice, forKey: "askAloud"); session?.askAloud = asksAloud }
+    }
+    var askAloud: Bool {
+        get { askAloudChoice ?? voiceOn }
+        set { askAloudChoice = newValue }
+    }
+    /// In a quiet session (`--self-test`) nothing speaks and no microphone opens.
+    var asksAloud: Bool { askAloud && !quietSessions }
+    /// The language of the questions; `auto` is the request's own.
+    enum AskLanguage: String, CaseIterable { case auto, en, hi }
+    @Published var askLanguage: AskLanguage {
+        didSet { defaults.set(askLanguage.rawValue, forKey: "askLanguage"); captureChanged(oldValue != askLanguage) }
+    }
     /// How long a question waits, in seconds. The brain waits 60.
-    static let countdowns = 5...30
+    static let countdowns = 10...30
     static func countdown(stored: Int?) -> Int {
-        // Settings used to offer 1 to 10: a question gone in 2 s can't be
-        // read, let alone answered.
+        // Settings used to offer 1 to 10: a question gone in 5 s can't be
+        // heard, thought about and answered.
         guard let stored, stored >= countdowns.lowerBound else { return 15 }
         return min(countdowns.upperBound, stored)
     }
@@ -202,9 +218,15 @@ final class AppState: ObservableObject {
         }
     }
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
+    /// The screen's edges glow while Mino works on a task (EdgeGlow.swift).
+    @Published var glowOn: Bool { didSet { defaults.set(glowOn, forKey: "glowOn"); overlay.edgeGlow = glowOn } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
-    @Published var letModelSeeMino: Bool { didSet { defaults.set(letModelSeeMino, forKey: "seeMino") } }
+    /// The companion and its cards in the user's own screenshots and
+    /// recordings. The model never gets them: they cover what it aims at.
+    @Published var showInRecordings: Bool {
+        didSet { defaults.set(showInRecordings, forKey: "seeMino"); overlay.setVisibleToCapture(showInRecordings) }
+    }
     /// Drawings (Settings > General): the model may draw on screen, sees its
     /// own drawings in the frames (on by default, so it can check them), and
     /// the companion glides at this speed.
@@ -298,6 +320,7 @@ final class AppState: ObservableObject {
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
         session?.speakLive = liveVoice
+        session?.askAloud = asksAloud
         session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
     }
 
@@ -360,6 +383,10 @@ final class AppState: ObservableObject {
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
     @Published var listening = false
+    /// The microphone is open for the answer to a question Mino asked out loud.
+    @Published var answerMicOpen = false
+    /// The question this push to talk answers: it was open when the keys went down.
+    var talkAnswers: String?
     @Published var live = false
     @Published var liveDetail: String?
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
@@ -464,6 +491,9 @@ final class AppState: ObservableObject {
     }
     private var audioWatch = MicrophoneAudioWatch()
     private let audioWatchLock = NSLock()
+    /// Where Live's microphone goes while Mino waits for an answer
+    /// (`openAnswerMicrophone`). Read on the microphone's thread, under the lock.
+    private var answerSink: ((Data) -> Void)?
     private var stopAudioWatch: (() -> Void)?
     private var audioGeneration = 0
     private var audioWarningShowing = false
@@ -527,11 +557,14 @@ final class AppState: ObservableObject {
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         autoReturn = d.object(forKey: "autoReturn") as? Bool ?? true
         autoSend = d.bool(forKey: "autoSend")
+        askAloudChoice = d.object(forKey: "askAloud") as? Bool
+        askLanguage = AskLanguage(rawValue: d.string(forKey: "askLanguage") ?? "") ?? .auto
         countdown = Self.countdown(stored: d.object(forKey: "countdown") as? Int)
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
+        glowOn = d.object(forKey: "glowOn") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
-        letModelSeeMino = d.bool(forKey: "seeMino")
+        showInRecordings = d.bool(forKey: "seeMino")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
@@ -567,6 +600,7 @@ final class AppState: ObservableObject {
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         Theme.Buddy.onScreen = buddySize
+        overlay.edgeGlow = glowOn
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
     }
@@ -664,7 +698,7 @@ final class AppState: ObservableObject {
     var sharedApp: String? { privateApp.isEmpty ? nil : privateApp }
 
     var menuBarActivity: MenuBarActivity {
-        MenuBarActivity(label: status == .connected ? label : .idle, microphoneOpen: listening || live)
+        MenuBarActivity(label: status == .connected ? label : .idle, microphoneOpen: listening || live || answerMicOpen)
     }
 
     /// The streaming indicator line, while connected.
@@ -850,8 +884,27 @@ final class AppState: ObservableObject {
     lazy var ensureBrain: (String, @escaping (BrainProcess.Outcome) -> Void) -> Void = { [unowned self] url, done in
         let accounts = self.brainAccounts
         let read = self.brainKeys
+        let saved = self.savedKeyAccounts
         self.brain.ensure(brainURL: url, providerSpec: self.brainProviderSpec, arguments: self.brainArguments,
-                          keys: { read(accounts) }, done: done)
+                          keys: { [weak self] in
+                              let explain = self?.explainKeyWait()
+                              defer { explain?() }
+                              return BrainLaunch.markRefused(read(accounts), accounts: accounts, saved: saved())
+                          }, done: done)
+    }
+
+    /// Reading a saved key takes a moment, unless macOS asks the user first:
+    /// then the start waits for an answer in a window that may be behind
+    /// others. Says so once the read takes longer than `after`; the returned
+    /// closure ends it. Any thread.
+    func explainKeyWait(after: TimeInterval = 1.5) -> () -> Void {
+        let note = BrainLaunch.keyWaitNote
+        let say = DispatchWorkItem { [weak self] in self?.brainNote = note }
+        DispatchQueue.main.asyncAfter(deadline: .now() + after, execute: say)
+        return { [weak self] in
+            say.cancel()
+            DispatchQueue.main.async { if self?.brainNote == note { self?.brainNote = "Starting the brain" } }
+        }
     }
 
     /// No session can open (the brain did not start, for example after a
@@ -1035,12 +1088,14 @@ final class AppState: ObservableObject {
         cfg.confirmCountdown = Double(countdown)
         cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
-        cfg.capture.includeOwnWindows = letModelSeeMino
-        overlay.setVisibleToCapture(letModelSeeMino)
+        overlay.setVisibleToCapture(showInRecordings)
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
+        overlay.drawing.inFrames = cfg.modelSeesDrawings
         cfg.speakLive = liveVoice
         cfg.speech = speechSettings
+        cfg.askAloud = asksAloud
+        cfg.askLanguage = askLanguage.rawValue
         // Read only when the cloud voice is picked; it stays in this process.
         cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
         // Push to talk's last path: Apple's speech, on this Mac only.
@@ -1126,6 +1181,9 @@ final class AppState: ObservableObject {
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
+        s.answerMicrophone = AnswerMicrophone(
+            open: { [weak self] chunk, level in self?.openAnswerMicrophone(chunk: chunk, level: level) ?? false },
+            close: { [weak self] in self?.closeAnswerMicrophone() })
         s.events.task = { [weak self] t in self?.taskUpdated(t) }
         s.events.commandDone = { [weak self] c, out in
             if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
@@ -1322,10 +1380,15 @@ final class AppState: ObservableObject {
         mic.onChunk = { [weak self] c in
             guard let self else { return }
             self.audioWatchLock.lock()
-            let current = self.audioGeneration
+            let current = self.audioGeneration, answer = self.answerSink
             self.audioWatchLock.unlock()
             guard current == gen else { return }
             if requiresLive && !self.live { return }
+            if let answer {  // Mino asked something: this is the answer, not talk for Live
+                answer(c)
+                self.noteAudio(gen, at: self.audioClock())
+                return
+            }
             self.audioSeq &+= 1
             self.session?.sendAudio(c, seq: self.audioSeq)
             self.noteAudio(gen, at: self.audioClock())
@@ -1397,7 +1460,8 @@ final class AppState: ObservableObject {
                 overlay.model.showError(Self.liveMicStopped)
             } else {
                 stopListening()
-                overlay.model.showError(Self.talkMicStopped)
+                // Over an open question an error would answer it no.
+                if session?.openQuestion == nil { overlay.model.showError(Self.talkMicStopped) }
             }
             return
         }
@@ -1433,6 +1497,7 @@ final class AppState: ObservableObject {
             return
         }
         if listening { stopListening() }
+        closeAnswerMicrophone()
         mic.deviceID = chosenMicrophone
         beginAudioCapture(requiresLive: true)
         do { try mic.start() } catch {
@@ -1450,6 +1515,7 @@ final class AppState: ObservableObject {
         guard live else { return }
         live = false
         liveDetail = nil
+        closeAnswerMicrophone()  // a question was listening through this microphone
         mic.stop()
         endAudioCapture()
         if notify { session?.stopLive() }
@@ -1457,28 +1523,76 @@ final class AppState: ObservableObject {
         overlay.model.set(state: .idle)
     }
 
+    /// The microphone for the answer to a question Mino just asked out loud.
+    /// Live's is open already: its sound goes to the question meanwhile.
+    /// False when it cannot open now: it is in use, or macOS has not allowed
+    /// it (a question is no moment for a permission prompt). Then the card asks.
+    func openAnswerMicrophone(chunk: @escaping (Data) -> Void, level: @escaping (Double) -> Void) -> Bool {
+        guard !listening, !answerMicOpen, disclosureAccepted, !quietSessions, currentPermissions().microphone == .allowed else { return false }
+        if live {
+            audioWatchLock.withLock { answerSink = chunk }
+            answerMicOpen = true
+            return true
+        }
+        mic.deviceID = chosenMicrophone
+        mic.onChunk = chunk
+        mic.onLevel = level
+        do { try mic.start() } catch {
+            mic.onChunk = nil
+            mic.onLevel = nil
+            return false
+        }
+        answerMicOpen = true
+        return true
+    }
+
+    func closeAnswerMicrophone() {
+        guard answerMicOpen else { return }
+        let shared = audioWatchLock.withLock { () -> Bool in
+            defer { answerSink = nil }
+            return answerSink != nil
+        }
+        if shared {  // Live goes on listening
+            answerMicOpen = false
+            return
+        }
+        mic.onChunk = nil  // stopping delivers a last piece that is no part of the answer
+        mic.onLevel = nil
+        mic.stop()
+        answerMicOpen = false
+    }
+
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
+    /// While Mino asks something, what is said then is the answer.
     func startListening() {
         session?.stopSpeaking()  // the talk shortcut silences Mino at once
         guard !listening, !live else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         // A denied microphone records silence: say so instead of showing Listening.
+        let question = session?.openQuestion
         if let problem = checkReadiness(for: .spoken) {
-            notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
+            if question != nil {
+                overlay.model.say(problem.full)  // an error state would answer the question no
+            } else {
+                notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
+            }
             return
         }
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
+        talkAnswers = question
+        if question != nil { session?.talkKey(down: true) }  // Mino stops asking and hands over the microphone
         mic.deviceID = chosenMicrophone
         session?.beginTalk()
         beginAudioCapture(requiresLive: false)
         do {
             try mic.start()
             listening = true
-            overlay.model.set(state: .listening)
+            if question == nil { overlay.model.set(state: .listening) }
         } catch {
             endAudioCapture()
-            overlay.model.showError("Microphone unavailable")
+            talkAnswers = nil
+            if question == nil { overlay.model.showError("Microphone unavailable") } else { session?.talkFailed() }
         }
     }
 
@@ -1487,8 +1601,16 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         listening = false
+        if let question = talkAnswers {
+            talkAnswers = nil
+            overlay.model.setMicLevel(0)
+            session?.endAudio(confirm: question)
+            session?.talkKey(down: false)
+            return
+        }
         session?.endAudio()
-        overlay.model.set(state: .thinking)
+        // A question that came up meanwhile stays: leaving Waiting answers it no.
+        if session?.openQuestion == nil { overlay.model.set(state: .thinking) }
     }
 
     // MARK: - Companion: microphone, answer, memory

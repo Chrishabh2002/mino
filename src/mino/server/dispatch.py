@@ -9,13 +9,23 @@ from contextlib import suppress
 from io import BytesIO
 
 from PIL import Image
-from .. import draw
+from .. import ask, draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    parse_line,
+    rescale,
+)
 from ..elements import _clean_text
+from ..instant import is_browser
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
@@ -164,6 +174,31 @@ class WireGate(SafetyGate):
         names = (s.state.get("frontmost_app"), s.state.get("frontmost_bundle"), getattr(s, "target_app", None))
         return [*super().near_apps(), *(n for n in names if isinstance(n, str) and n)]
 
+    def front_app(self):
+        """The app input goes to, as far as the client says."""
+        app = getattr(self.s, "target_app", None) or self.s.state.get("frontmost_app")
+        return app if isinstance(app, str) else None
+
+    def request_text(self):
+        """The user's own words for the running task; "" for a task the model,
+        Live or an MCP client started."""
+        s = self.s
+        t = s.tasks.get(s.current) if getattr(s, "current", None) else None
+        return t.title if t is not None and t.id in s.user_tasks else ""
+
+    def spoken_language(self):
+        """The language to ask in: that of the request. In Live nobody typed
+        one, so that of what the user last said."""
+        live = getattr(self.s, "live", None)
+        return ask.language(self.request_text()) if self.request_text() or live is None else live.language
+
+    def user_closes(self):
+        return ask.closes_asked(self.request_text()) if is_browser(self.front_app()) else 0
+
+    def without_password(self):
+        table = self.s.elements.latest
+        return list(table.elements.values()) if table is not None and table.no_password else None
+
     # The gate's own held set holds only keys it approved; the client
     # reports what is really down. After a desync (a reconnect with cmd
     # still down, the set cleared on Paused or Listening) either can miss a
@@ -187,15 +222,26 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        # An app that asks out loud says the step in plain words and sends
+        # back what it heard (session.answered); the others show `summary`.
+        aloud = None
+        if "ask.question" in s.capabilities:
+            lang = s.ask_language if s.ask_language != "auto" else self.spoken_language()
+            aloud = ask.question(cmd, verdict.reason, lang, about=verdict.about, browser=is_browser(self.front_app()))
+            s.asking = (key, aloud)
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+                countdown_s=60,
+                **({"question": aloud.wire()} if aloud is not None else {}),
+            )
+        finally:
+            s.asking = None
         await s.label("Working")
         return approved is True
 
@@ -246,7 +292,13 @@ class MissingKey(ValueError):
         """`platform`: the client's, from session.create (the Mac app sends none)."""
         self.vendor, self.env = vendor, env
         name = VENDOR_NAMES.get(vendor, vendor)
-        if os.environ.get("MINO_APP_KEYS") is not None:
+        if env in os.environ.get("MINO_APP_KEYS_REFUSED", "").split(","):
+            # Saved, but macOS gave it to nobody (cli.APP_KEYS_REFUSED_ENV):
+            # pasting it again would not help.
+            super().__init__(
+                f"macOS kept your {name} key from Mino. Quit Mino, open it again and choose Always Allow when macOS asks."
+            )
+        elif os.environ.get("MINO_APP_KEYS") is not None:
             # Mino.app started this brain (cli.APP_KEYS_ENV) and strips
             # inherited keys from it: a variable would never reach it.
             super().__init__(f"No key for {name}. Paste it in Settings > Models.")
@@ -394,6 +446,14 @@ RECOVERY_HINTS = {
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
+    "open_failed": "it did not open. Look at the new screenshot: it may be open already, or another way in is "
+    "on the screen. Try it once more only if neither is so.",
+    "open_timeout": "it is slow to open. Write wait 1000 and look at the new screenshot before anything else.",
+    # Seen in Numbers while it opened a new sheet. The next turn waits until
+    # the screen comes again (`_wait_frames`, up to frames_held_max_s).
+    "held": "the app checked the screen for a password field for a moment, so this line and those after it did not "
+    "run. The lines before it did. Go on from the new screenshot.",
+    "no element table": "the list of elements was not there yet. Use the elements listed this turn.",
     "focus_failed": "that field did not take the keyboard, so nothing was typed. Look at the new screenshot, click "
     "inside the field, then type.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
@@ -410,6 +470,10 @@ DRIVE_RECOVERIES = frozenset(
         "open_not_found",
         "dock_item",
         "focus_failed",
+        "open_failed",
+        "open_timeout",
+        "no element table",
+        "held",
     }
 )
 # Direct lines whose target the element table names: pointer lines and #N.
@@ -435,6 +499,14 @@ def recoverable(error, mode):
     return RECOVERY_HINTS.get(code)
 
 
+def refusal(cmd, timing) -> str:
+    """Why this line ended the task, for the user and brain.log. The verb and
+    the reason only: what a `type` line holds is the user's text."""
+    what = "typing" if cmd.verb in ("type", "el_type") else cmd.verb.replace("el_", "").replace("_", " ")
+    why = timing.extra.get("error") or timing.extra.get("denied_why") or "not allowed"
+    return f"{what} did not run: {why}"[:200]
+
+
 def client_to_session(at, frame):
     """A client-clock time on the session clock, offset by the newest frame
     (its client timestamp vs when it reached the brain; on loopback the
@@ -443,6 +515,41 @@ def client_to_session(at, frame):
     if not isinstance(at, (int, float)) or not isinstance(client_ts, (int, float)):
         return None
     return at + (frame.t - client_ts)
+
+
+def reported_focus(s):
+    """The focused element of the target app (the frontmost app without
+    one) from the client's last client.state `ax_focus`: {role, title,
+    context?}, where context is the title and text of the dialog around
+    it. Untrusted app text: the safety gate reads it, and Live mode's model
+    is told the role and the title.
+
+    None when the report may predate the last line that moved focus.
+    `after_cmd` names the last command the client had run when it started
+    reading focus; a focus-moving line with a later id makes the report
+    stale however recently it arrived (a slow read reports old focus).
+    A report without `after_cmd` counts only before any line moved focus.
+    Also, a report counts only once it arrived FOCUS_REPORT_LAG_S after
+    that line ran."""
+    if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
+        return None
+    f = s.state.get("ax_focus")
+    if not isinstance(f, dict):
+        return None
+    after = _cmd_serial(f.get("after_cmd"))
+    if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
+        # Older than the last focus move, or naming a command this
+        # session never sent (c_999999999999): not a report to trust.
+        return None
+    role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
+    if not role:
+        return None
+    el = {"role": role[:64]}
+    if title:
+        el["title"] = title
+    if context:
+        el["dialog"] = context
+    return el
 
 
 class SessionBrain(Brain):
@@ -455,6 +562,13 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+
+    async def checking(self, on):
+        """Show that Mino looks at the screen before it calls a task done."""
+        if on:
+            await self.executor.s.label("Working", "Checking the screen")
+        else:
+            await self.executor.s.label("Thinking")
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -502,38 +616,7 @@ class SessionBrain(Brain):
         s.focus_moved_serial = s.serial
 
     def client_focus(self):
-        """The focused element of the target app (the frontmost app without
-        one) from the client's last client.state `ax_focus`: {role, title,
-        context?}, where context is the title and text of the dialog around
-        it. Untrusted app text, read only by the safety gate.
-
-        None when the report may predate the last line that moved focus.
-        `after_cmd` names the last command the client had run when it started
-        reading focus; a focus-moving line with a later id makes the report
-        stale however recently it arrived (a slow read reports old focus).
-        A report without `after_cmd` counts only before any line moved focus.
-        Also, a report counts only once it arrived FOCUS_REPORT_LAG_S after
-        that line ran."""
-        s = self.executor.s
-        if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
-            return None
-        f = s.state.get("ax_focus")
-        if not isinstance(f, dict):
-            return None
-        after = _cmd_serial(f.get("after_cmd"))
-        if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
-            # Older than the last focus move, or naming a command this
-            # session never sent (c_999999999999): not a report to trust.
-            return None
-        role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
-        if not role:
-            return None
-        el = {"role": role[:64]}
-        if title:
-            el["title"] = title
-        if context:
-            el["dialog"] = context
-        return el
+        return reported_focus(self.executor.s)
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
@@ -603,7 +686,7 @@ class SessionBrain(Brain):
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
             else:
-                self.killswitch.trigger("command failed or denied")
+                self.killswitch.trigger(refusal(cmd, timing))
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
@@ -642,7 +725,7 @@ class SessionBrain(Brain):
             self._recoveries += 1
             self.feedback.append(why)
         else:
-            self.killswitch.trigger("command failed or denied")
+            self.killswitch.trigger(refusal(cmd, timing))
         return True
 
     async def report(self, timing):
@@ -687,7 +770,11 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    async def raw(self, lines, shown=None, table=None):
+        """Run direct command lines. `shown`: the size of the picture their
+        coordinates were read from, when it was smaller than the frame.
+        `table`: the element table their numbers are from (`press #N`), when
+        the caller has one; the client reads the element again anyway."""
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
@@ -695,16 +782,25 @@ class SessionBrain(Brain):
         # (BrainLoop._turn): the client sends it just after the frame.
         # With the whole screen shared only lines that land on an element wait:
         # a spoken "scroll down" or "open Safari" needs no table.
-        reads = self.elements is not None and (
-            not self.elements.fresh_only or any(LANDS_ON_ELEMENT.search(line) for line in lines)
+        reads = (
+            table is None
+            and self.elements is not None
+            and (not self.elements.fresh_only or any(LANDS_ON_ELEMENT.search(line) for line in lines))
         )
-        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if reads else None
-        commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+        if reads:
+            table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
+        size = (frame.width, frame.height)
+        w, h = shown or size
+        commands = [parse_line(line, width=w, height=h, elements=table) for line in lines]
+        if shown:
+            commands = [rescale(c, shown, size) if isinstance(c, Command) else c for c in commands]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
         # Keys an earlier act holds down turn these lines into chords, as in a turn.
         self._planned_held = set(self.gate.held)
+        if table is not None and not reads:
+            self._plan_frame, self.table = frame, table
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
@@ -717,6 +813,7 @@ class SessionBrain(Brain):
                         # the table for the newest frame: an earlier line of
                         # the batch may have opened a dialog.
                         newest = self.ring.newest() or frame
+                        self._plan_frame = newest
                         self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)

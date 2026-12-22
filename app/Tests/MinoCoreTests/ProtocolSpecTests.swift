@@ -44,6 +44,7 @@ import Testing
         "WireCommand": { _ = try JSONDecoder().decode(WireCommand.self, from: $0) },
         "SafetyEvent": { _ = try JSONDecoder().decode(SafetyEvent.self, from: $0) },
         "ConfirmRequest": { _ = try JSONDecoder().decode(ConfirmRequest.self, from: $0) },
+        "ConfirmHeard": { _ = try JSONDecoder().decode(ConfirmHeard.self, from: $0) },
         "InkDraw": { _ = try JSONDecoder().decode(InkDraw.self, from: $0) },
         "SayEvent": { _ = try JSONDecoder().decode(SayEvent.self, from: $0) },
         "TaskUpdated": { _ = try JSONDecoder().decode(TaskUpdated.self, from: $0) },
@@ -93,7 +94,9 @@ import Testing
         #expect(try keys(meta).isSubset(of: known("FrameMeta")))
         let el = AXElementInfo(role: "AXButton", title: "Go", x: 1, y: 2, w: 3, h: 4, n: 1, enabled: false,
                                help: "Go there", ancestor: "Toolbar", dialog: "Delete it?")
-        #expect(try keys(AXElements(table: "t", frameSeq: 1, frame: [2, 3], elements: [el], truncated: true)).isSubset(of: known("AXElements")))
+        #expect(try keys(AXElements(table: "t", frameSeq: 1, frame: [2, 3], elements: [el], truncated: true,
+                                         noPassword: true)).isSubset(of: known("AXElements")))
+        #expect(try keys(AXElements(table: "t", frameSeq: 1, frame: [2, 3], elements: nil)) == ["table", "frame_seq", "frame"])
         #expect(try keys(el).isSubset(of: known("AXElement")))
         #expect(try keys(CommandResult(cmdID: "c", ok: true, at: 1, error: "x", observed: [:])).isSubset(of: known("CommandResult")))
         #expect(try keys(InputNack(scope: .escape, cmdIDs: [], released: [])).isSubset(of: known("InputNack")))

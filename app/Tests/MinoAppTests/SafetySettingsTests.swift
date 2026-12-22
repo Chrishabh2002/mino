@@ -26,15 +26,16 @@ import Testing
 
     @Test func aQuestionWaitsLongEnoughToBeRead() {
         #expect(AppState.countdown(stored: nil) == 15)
-        // The old 1 to 10 scale: a question gone in 2 s cannot be answered.
-        #expect([1, 2, 3, 4].allSatisfy { AppState.countdown(stored: $0) == 15 })
+        // Older, shorter choices: a question gone in 5 s cannot be heard,
+        // thought about and answered.
+        #expect([1, 2, 5, 9].allSatisfy { AppState.countdown(stored: $0) == 15 })
         #expect(AppState.countdown(stored: 10) == 10 && AppState.countdown(stored: 300) == 30)
         withStore("countdown") { store in
             store.set(2, forKey: "countdown")
             let state = AppState(store: store)
             #expect(state.countdown == 15)
             state.countdown = 1
-            #expect(state.countdown == 5 && store.integer(forKey: "countdown") == 5)
+            #expect(state.countdown == 10 && store.integer(forKey: "countdown") == 10)
             state.countdown = 90
             #expect(state.countdown == 30)
         }

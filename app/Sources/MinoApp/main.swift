@@ -176,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidShow(_ notification: Notification) {
         guard let w = popover.contentViewController?.view.window else { return }
+        w.makeKey()  // typing goes to the box, also when Mino was not the active app yet
         let check: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated { self?.keepPopoverOnScreen() }
         }

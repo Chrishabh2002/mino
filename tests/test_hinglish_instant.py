@@ -35,6 +35,12 @@ CHROME = "Google Chrome"
         ("right click karo", "right click"),
         ("enter dabao", "press enter"),
         ("एंटर दबाओ", "press enter"),
+        ("enter karo", "press enter"),
+        ("mino enter kar do", "press enter"),
+        ("enter maro", "press enter"),
+        ("एंटर करो", "press enter"),
+        ("enter", "press enter"),
+        ("hit enter", "press enter"),
         ("cmd s dabao", "press cmd s"),
         # Browser keys
         ("wapas jao", "go back"),
@@ -79,6 +85,9 @@ def test_again_needs_a_scroll_just_before():
         "neeche",  # may answer a question
         "wapas",
         "forward karo",  # may mean an email
+        "return karo",  # may mean a parcel
+        "enter my name",
+        "enter the city karo",
         "message neeche karo",
         '"neeche scroll karo"',
         "neeche scroll karo aur pehla video kholo",

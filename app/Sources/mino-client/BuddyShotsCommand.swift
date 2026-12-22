@@ -21,6 +21,13 @@ enum BuddyShotsCommand {
             }
             NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
                 try? save(ConfirmSceneView(), CGSize(width: 600, height: 360), dir.appendingPathComponent("confirm-light.png"))
+                Theme.Buddy.onScreen = .large
+                for m in TaskSceneView.Moment.allCases {
+                    let scene = TaskSceneView(m).environment(\.colorScheme, .light)
+                    for _ in 0..<2 {  // the second time the pill knows its size, as on the next frame on screen
+                        try? save(scene, TaskSceneView.size, dir.appendingPathComponent("task-\(m).png"))
+                    }
+                }
             }
         } catch { fail("buddy-shots: \(error)") }
         print("wrote \(dir.path)")

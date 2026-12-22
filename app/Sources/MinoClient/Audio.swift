@@ -2,6 +2,7 @@ import AudioToolbox
 import AVFoundation
 import Combine
 import Foundation
+import MinoCatch
 
 /// Converts any PCM buffer to 24 kHz mono 16-bit little-endian samples.
 public final class PCMConverter {
@@ -144,6 +145,18 @@ public protocol MicrophoneStreaming: AnyObject {
     func stop()
 }
 
+enum MicrophoneError: LocalizedError, Equatable {
+    case none
+    case refused(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .none: "No microphone is connected to this Mac."
+        case .refused(let why): "The microphone could not be opened (\(why))."
+        }
+    }
+}
+
 /// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
 /// prompt for permission); nothing starts it until the user holds the talk key.
 public final class MicStreamer: MicrophoneStreaming {
@@ -155,13 +168,39 @@ public final class MicStreamer: MicrophoneStreaming {
     public private(set) var running = false
     /// Core Audio device to open; nil = the system default input.
     public var deviceID: UInt32?
+    private var routeWatch: NSObjectProtocol?
 
     public init() {}
+
+    deinit { routeWatch.map(NotificationCenter.default.removeObserver) }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
 
     public func start() throws {
         guard !running else { return }
+        try open()
+        running = true
+        if routeWatch == nil {
+            routeWatch = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) {
+                [weak self] _ in self?.routeChanged()
+            }
+        }
+    }
+
+    /// The engine stops by itself when the sample rate or the device changes
+    /// under it: a Bluetooth headset goes from music to call quality as its
+    /// microphone opens. Without a new start no more sound would come, and
+    /// nobody would be told. `tries`: the device can need a moment.
+    func routeChanged(tries: Int = 5) {
+        guard running, !engine.isRunning else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        do { try open() } catch {
+            guard tries > 1 else { return }  // the silence watch reports it
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.routeChanged(tries: tries - 1) }
+        }
+    }
+
+    private func open() throws {
         let input = engine.inputNode
         if var id = deviceID, let unit = input.audioUnit {
             // A device that vanished since Settings listed it: keep the default.
@@ -169,8 +208,14 @@ public final class MicStreamer: MicrophoneStreaming {
                                      &id, UInt32(MemoryLayout<UInt32>.size))
         }
         let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+        // No microphone at all (a Mac mini has none): both formats are empty,
+        // and installing the tap anyway ended the app, in the middle of a
+        // question Mino had just asked out loud.
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { throw MicrophoneError.none }
         converter = PCMConverter(from: fmt)
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
+        if let why = MinoInstallTap(input, 0, 1024, fmt, { [weak self] buf, _ in self?.handle(buf) }) {
+            throw MicrophoneError.refused(why)
+        }
         do {
             try engine.start()
         } catch {
@@ -179,7 +224,6 @@ public final class MicStreamer: MicrophoneStreaming {
             input.removeTap(onBus: 0)
             throw error
         }
-        running = true
     }
 
     /// The format the microphone tap is installed with: the input hardware's

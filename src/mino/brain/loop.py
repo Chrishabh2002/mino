@@ -22,9 +22,11 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
+from ..capture.effect import Effect, effect
 from ..clock import ActionTiming, SessionClock
-from .. import draw, sites
+from .. import aim, cells, dates, draw, sites
 from ..commands import (
+    GRID,
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
     MAX_STROKE_POINTS,
@@ -37,13 +39,23 @@ from ..commands import (
     coordinate_space,
     element_name,
     element_describe,
+    element_role,
+    format_command,
     parse_line,
     quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from ..providers.base import (
+    Message,
+    Provider,
+    ProviderError,
+    blip_delay,
+    next_step,
+    think,
+    unreadable_reply,
+)
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -60,7 +72,9 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import build_context, system_prompt
+from .judge import UNSURE, YES, Judge, Judgement, cannot_see, claim
+from .pages import PagesRead
+from .prompt import build_context, form_hint, plain_note, system_prompt, tabs_hint
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -175,9 +189,9 @@ def sends_keys(cmd: Command) -> bool:
 
 @dataclass
 class BrainConfig:
-    max_turns: int = 6
-    max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_turns: int = 12
+    max_seconds: float = 240.0
+    max_tokens: int = 800
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
@@ -316,6 +330,48 @@ def global_shortcut(cmd: Command, platform: str | None = None) -> bool:
     return keys in GLOBAL_COMBOS[resolve_platform(platform)]
 
 
+# The same task may be refused as "not done" this often before the run ends
+# unverified: a judge that is wrong must not keep the model acting.
+MAX_REFUSALS = 3
+# After something that loads a page or an app, the next screenshot waits until
+# the screen has been still this long, at most the seconds given per action:
+# a half-loaded page got the click meant for the finished one.
+QUIET_S = 0.35
+QUIET_OPEN_S = 2.5
+QUIET_PRESS_S = 0.9
+# A page or an app that is still loading when `done` is judged: how long the
+# judge waits for the screen to move on before its first answer counts.
+JUDGE_AGAIN_S = 1.2
+# The Mac client cuts a field's value at 120 characters: text typed at the end
+# of a longer one is not in it.
+FIELD_VALUE_MAX = 110
+NOTE_CHARS = 300
+
+
+@dataclass
+class TurnRecord:
+    """One planner turn for the journal: what the model noted about the screen
+    before it acted, and where its commands begin in `confirmed`."""
+
+    turn: int
+    confirmed0: int
+    changes0: int | None
+    note: str = ""
+    opened: bool = False
+    frame: Frame | None = None  # the screen before the turn's first action
+    earlier: Frame | None = None  # what the turn was planned on, once it acted
+    clicks: list[tuple[int, int]] = field(default_factory=list)
+
+
+def thought(prose: list[str]) -> str:
+    """The note a reply starts with (`# The page shows ...`), as plain text.
+    It never runs: no line that starts with # is a command."""
+    for line in prose:
+        if line.lstrip().startswith("#"):
+            return plain_note(line)[:NOTE_CHARS]
+    return ""
+
+
 def same_app(opened: str, front: str) -> bool:
     """Is `front` (the frontmost app's name) what `open "opened"` asked for?
     Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder."""
@@ -337,6 +393,9 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
+    # Status "done", but the screen cannot show it (something copied, a
+    # sound): said to the user instead of passing it off as checked.
+    unseen: bool = False
 
 
 class Printer:
@@ -361,7 +420,9 @@ class FrameSource(Protocol):
     def latest(self, n: int = 1) -> list[Frame]: ...
     def newest(self) -> Frame | None: ...
     async def wait_first(self, timeout: float = 5) -> Frame | None: ...
-    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None: ...
+    async def wait_change_after(
+        self, t: float, timeout: float, client_t: float | None = None, real: Callable[[Frame], bool] | None = None
+    ) -> Frame | None: ...
     async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None: ...
 
 
@@ -404,8 +465,19 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        judge: Judge | None = None,
     ):
         self.provider = provider
+        # Looks at the screen after `done` when no decision model can
+        # (brain/judge.py); None: only the decider is asked.
+        self.judge = judge
+        self._judged: Judgement | None = None  # its last verdict
+        self._refusals = 0  # times it found the task not finished
+        self._acts = 0  # action lines that were sent, since the last refusal
+        self._first_frame: Frame | None = None  # the screen when the task came in, as the planner saw it
+        self.journal: list[str] = []  # one line per finished turn: note, commands, what the screen did
+        self._record: TurnRecord | None = None  # the turn not in the journal yet
+        self.pages: PagesRead | None = None  # what was read on the screens of this task
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -438,6 +510,8 @@ class Brain:
         # None = no tables here, coordinates only.
         self.elements = elements
         self.table = None  # the table shown to the model this turn
+        self._plan_frame: Frame | None = None  # the frame the model is planning on
+        self._aimed: dict[int, dict] = {}  # id(line) -> the control its click was put on, until planned
         # Where the pointer and keyboard focus will be once the lines assessed
         # so far have run (safety gate targets, `_plan`), and where the
         # held mouse button went down.
@@ -468,6 +542,7 @@ class Brain:
         self.cursor = cursor
         self.ax_chain = ax_chain
         self.user_idle = user_idle
+        self._taken_over = False  # the user took over in this turn (`interrupt`)
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
         self.transcript: list[str] = []
@@ -492,6 +567,15 @@ class Brain:
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
+        # The screen just before that command, one from a little earlier, and
+        # where it clicked: what it changed is measured against these.
+        self._before: Frame | None = None
+        self._earlier: Frame | None = None
+        self._clicked: list[tuple[int, int]] = []
+        self._effects: dict[tuple[int, int], Effect | None] = {}
+        # One line per turn for a log file: command words and what the screen
+        # did, never a name, a typed word or a picture.
+        self.on_step: Callable[[str], None] | None = None
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
@@ -510,6 +594,7 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._typed: Command | None = None  # the last action line, when it typed text
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -560,6 +645,7 @@ class Brain:
             self._log("interrupt_ignored", reason=reason)
             return
         if reason.startswith("user"):
+            self._taken_over = True
             self.takeovers += 1
             if self._target_pending:
                 # Issue #236: after the user takes over, the app a pending
@@ -582,6 +668,8 @@ class Brain:
                 self.task = text
 
     def _cursor_px(self, frame: Frame) -> tuple[int, int] | None:
+        if at := frame.meta.get("cursor"):
+            return at[0], at[1]
         if not self.cursor or frame.display is None:
             return None
         try:
@@ -854,15 +942,43 @@ class Brain:
 
     def _hit(self, x: int, y: int) -> dict | None:
         """The smallest element of this turn's table under a point, or None."""
-        table = self.table
+        table = self._click_table()
+        return None if table is None else aim.hit(table, x, y)
+
+    def _click_table(self):
+        """Where the controls are, for a pixel line: the table this turn
+        planned on or, when that one came too late for the prompt (a big web
+        page takes a second to read), the one that arrived since for the same
+        frame or a newer one of the same size."""
+        if self.table is not None or self.elements is None or self._plan_frame is None:
+            return self.table
+        f = self._plan_frame
+        late = self.elements.for_frame(f.width, f.height)
+        return late if late is not None and late.frame_seq >= f.seq else None
+
+    def _aim(self, cmd: Command) -> Command:
+        """A click on the rim of a control, or just beside one, goes onto it
+        (aim.py). Called once per line, before `_plan` and the gate read it,
+        so the gate judges the control the click lands on. The line keeps what
+        the model wrote as its `source`."""
+        if cmd.verb not in ("click", "double") or "x" not in cmd.args or "mouse" in self._planned_held:
+            return cmd
+        table = self._click_table()
         if table is None:
-            return None
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+            return cmd
+        x, y = cmd.args["x"], cmd.args["y"]
+        # A right click beside a file or a button asks for the menu of the
+        # place itself.
+        left = cmd.verb == "double" or cmd.args.get("button", "left") == "left"
+        to = aim.aim(table, x, y, beside=left)
+        if to is None:
+            return cmd
+        out = Command(cmd.verb, {**cmd.args, "x": to[0], "y": to[1]}, cmd.raw, cmd.index, source=cmd.as_written)
+        out.raw = format_command(out)
+        self._aimed[id(out)] = to[2]
+        self.print(f"  aimed: {cmd.raw} -> {out.raw} (onto the {element_role(to[2])})")
+        self._log("aimed", line=cmd.raw, to=out.raw)
+        return out
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -920,8 +1036,12 @@ class Brain:
         app, focus_before = self._plan_app, self._focus
         out: list[dict | None] = []
         focus_key = (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS)) or (v == "hold" and a.get("key") in FOCUS_KEYS)
+        aimed = self._aimed.pop(id(cmd), None)
         if v in ("click", "double") and "x" in a:
-            out.append(self._hit(a["x"], a["y"]))
+            # The control a click was aimed at counts as well as a label or an
+            # icon of its own that lies on top of it.
+            under = self._hit(a["x"], a["y"])
+            out += [aimed, under] if aimed is not None and under is not aimed else [under]
         elif v == "drag":
             out.append(self._hit(a["x2"], a["y2"]))
         elif (
@@ -1356,6 +1476,8 @@ class Brain:
         if cmd.verb == "inspect":
             self._inspected = True
         cmd = self._snap(cmd)
+        if assessment is None:
+            cmd = self._aim(cmd)  # not from the stream, where `handle` did it
         if cmd.verb == "point":
             if assessment is not None:
                 assessment.cancel()  # each line the pointer returns is gated on its own
@@ -1412,6 +1534,7 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)
             timing.dispatched_t = self.clock.now()
+            timing.extra["denied_why"] = verdict.reason
             self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
@@ -1435,6 +1558,8 @@ class Brain:
         refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
+        before = self.ring.newest()
+        clicked = self._click_points(cmd)
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
@@ -1519,10 +1644,23 @@ class Brain:
             # post time, seq and change count always describe that one line.
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
+            # Only a `type` that was the last thing sent can be read back: a
+            # Return after it may submit and empty the field.
+            self._typed = cmd if cmd.verb in ("type", "el_type") and res.error is None else None
             if res.error is None:
+                self._acts += 1
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                self._before, self._earlier, self._clicked = before, None, clicked
+                self._effects.clear()
+                if (rec := self._record) is not None:
+                    if rec.earlier is None and before is not None:
+                        # What moved between the plan and this first action
+                        # moved by itself.
+                        rec.earlier, rec.frame = rec.frame, before
+                        self._earlier = rec.earlier
+                    rec.clicks += clicked
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1538,6 +1676,8 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+            if self._record is not None:
+                self._record.opened = True
             if self.cfg.background and res.opened_kind == "app" and not res.opened_front:
                 # It stayed behind the window in front (one shared app), so the
                 # next screenshot still shows the old app. Without this a
@@ -1676,6 +1816,11 @@ class Brain:
             self.feedback.append("inspect failed: region outside the screenshot")
             return
         box = (left, top, right, bottom)
+        # The bounds as the model writes coordinates: a click read off the
+        # zoom otherwise lands in another part of the screen.
+        shown = box
+        if self.space == NORM1000:
+            shown = tuple(round(v * GRID / size) for v, size in zip(box, (frame.width, frame.height) * 2))
         try:
             img = Image.open(BytesIO(frame.jpeg))
             crop = img.crop(box)
@@ -1685,7 +1830,7 @@ class Brain:
             buf = BytesIO()
             crop.convert("RGB").save(buf, "JPEG", quality=80)
             self.extra_images.append(
-                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
+                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {shown}")
             )
         except Exception as exc:
             self.feedback.append(f"inspect failed: {exc}")
@@ -1698,7 +1843,7 @@ class Brain:
             except Exception:
                 chain = []
             if chain:
-                self.feedback.append(f"AX at inspect {box} center: " + " < ".join(e.label() for e in chain[:3]))
+                self.feedback.append(f"AX at inspect {shown} center: " + " < ".join(e.label() for e in chain[:3]))
 
     # -------------------------------------------------------------- app watch
     async def _watch_app_response(self, timing: ActionTiming) -> None:
@@ -1754,13 +1899,23 @@ class Brain:
 
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
+        turn_t = self.clock.now()
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
+        self._plan_frame = frame
+        self._aimed.clear()
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
         self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        if self._first_frame is None:
+            self._first_frame = frame
+        self._close_record()
+        if not self.cfg.guide:
+            # Something did not work: think longer about this turn.
+            think(self.provider, "hard" if turn > 1 and self.feedback else "step")
+            self._record = TurnRecord(turn, len(self.confirmed), getattr(self.ring, "changes", None), frame=frame)
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1784,10 +1939,24 @@ class Brain:
             )
             self.feedback.append(
                 f"Use image {len(frames)} for screen coordinates. "
-                f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
+                + (
+                    "Zooms from the previous turn use bounds on that image's 0-1000 grid (left, top, right, bottom). "
+                    "A spot at U V on a zoom's own 0-1000 grid is X = left + U * (right - left) / 1000, "
+                    "Y = top + V * (bottom - top) / 1000. "
+                    if self.space == NORM1000
+                    else "Zooms from the previous turn use pixel bounds (left, top, right, bottom). "
+                )
+                + f"{zooms}."
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        hints = list(self.hints)
+        if table and not self.cfg.guide and resolve_platform(self.cfg.platform) == "macos":
+            hints += filter(None, [form_hint(table.elements.values()), tabs_hint(table.elements.values())])
+        if self.pages is None:
+            self.pages = PagesRead(self.task)
+        app_notes = self.app_notes.for_app(self.notes_app()) if self.app_notes else None
+        page = self.pages.add(table, [*self.transcript, *hints, *(app_notes[1] if app_notes else [])])
         parts = dict(
             task=self.task,
             frame=frame,
@@ -1800,18 +1969,20 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
-            app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+            app_notes=app_notes,
+            journal=self.journal,
+            pages=self.pages.lines(page),
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+            **{**parts, "hints": [h for h in hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
         images = list(frames) + self.extra_images
@@ -1889,7 +2060,12 @@ class Brain:
             nonlocal n_cmds, done_queued, rejected
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
-            for p in parsed:
+            lines: list[Command | Rejected] = []
+            for a in parsed:
+                # A date or a table in one line: a line per key it takes.
+                whole = dates.spread(a, self.table) if isinstance(a, Command) else [a]
+                lines += [q for b in whole for q in (cells.spread(b) if isinstance(b, Command) else [b])]
+            for p in lines:
                 if done_queued:
                     # `done` ends the turn: lines the model wrote after it never run.
                     self.print(f"ignored after done: {p.raw}")
@@ -1900,12 +2076,15 @@ class Brain:
                     self._log("after_rejected", turn=turn, raw=p.raw)
                     skipped.append(p.raw)
                     continue
+                if isinstance(p, Command) and self.pages is not None and (why := self.pages.doubt(p)):
+                    p = Rejected(p.raw, why, p.index)
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     rejected = True
                     continue
+                p = self._aim(p)
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
                 t = ActionTiming(
@@ -1929,58 +2108,76 @@ class Brain:
 
         guard = StreamGuard()
         try:
-            async for raw_chunk in stream:
-                now = self.clock.now()
-                if self.killswitch.stopped or self.interrupted.is_set():
-                    stopped = True
-                    break
-                # Each part of the reply once, in order: a repeated or
-                # reordered chunk, or a retried reply, never runs a line twice.
-                chunk = guard.feed(raw_chunk)
-                if guard.diverged is not None:
-                    self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
-                    self._log("stream_diverged", turn=turn, why=guard.diverged)
-                    self.feedback.append(
-                        "Your reply started over with different lines after some had already run. "
-                        "Look at the new screenshot and plan from there."
-                    )
-                    stopped = True
-                    break
-                if not chunk:
-                    continue
-                text_parts.append(chunk)
-                if line_start is None and chunk.strip():
-                    line_start = now
-                if "\n" in chunk:
-                    parsed = parser.feed(chunk)
-                    handle(parsed, now, line_start)
-                    line_start = now if parser.buffer.strip() else None
+            try:
+                async for raw_chunk in stream:
+                    now = self.clock.now()
+                    if self.killswitch.stopped or self.interrupted.is_set():
+                        stopped = True
+                        break
+                    # Each part of the reply once, in order: a repeated or
+                    # reordered chunk, or a retried reply, never runs a line twice.
+                    chunk = guard.feed(raw_chunk)
+                    if guard.diverged is not None:
+                        self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
+                        self._log("stream_diverged", turn=turn, why=guard.diverged)
+                        self.feedback.append(
+                            "Your reply started over with different lines after some had already run. "
+                            "Look at the new screenshot and plan from there."
+                        )
+                        stopped = True
+                        break
+                    if not chunk:
+                        continue
+                    text_parts.append(chunk)
+                    if line_start is None and chunk.strip():
+                        line_start = now
+                    if "\n" in chunk:
+                        parsed = parser.feed(chunk)
+                        handle(parsed, now, line_start)
+                        line_start = now if parser.buffer.strip() else None
+                    else:
+                        parser.feed(chunk)
                 else:
-                    parser.feed(chunk)
-            else:
-                if guard.missing:
-                    # A gap that was never filled: the lines after it never run.
-                    self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
-                    self._log("stream_gap", turn=turn, waiting=guard.missing)
-                    self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
-                elif not guard.text.strip() and not self._stopping():
-                    # A stream of role or usage events can end normally. Sending
-                    # the screen again with command feedback would waste a turn.
-                    raise ProviderError("the planner returned no text")
-                elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
-                    # The reply stopped at the token limit in the middle of a
-                    # line: `click 640 300` cut to `click 640 3` is a valid
-                    # command the model never meant. The finished lines ran.
-                    cut = parser.buffer.strip()
-                    parser.buffer = ""
-                    self.print(f"reply cut at the token limit: {cut[:80]!r} did not run")
-                    self._log("reply_cut", turn=turn, raw=cut)
-                    self.feedback.append(
-                        f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
-                        "Resend that command, and keep replies shorter."
-                    )
-                else:
-                    handle(parser.flush(), self.clock.now(), line_start)
+                    if guard.missing:
+                        # A gap that was never filled: the lines after it never run.
+                        self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
+                        self._log("stream_gap", turn=turn, waiting=guard.missing)
+                        self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
+                    elif not guard.text.strip() and not self._stopping():
+                        # A stream of role or usage events can end normally. Sending
+                        # the screen again with command feedback would waste a turn.
+                        raise ProviderError("the planner returned no text")
+                    elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
+                        # The reply stopped at the token limit in the middle of a
+                        # line: `click 640 300` cut to `click 640 3` is a valid
+                        # command the model never meant. The finished lines ran.
+                        cut = parser.buffer.strip()
+                        parser.buffer = ""
+                        self.print(f"reply cut at the token limit: {cut[:80]!r} did not run")
+                        self._log("reply_cut", turn=turn, raw=cut)
+                        self.feedback.append(
+                            f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
+                            "Resend that command, and keep replies shorter."
+                        )
+                    else:
+                        handle(parser.flush(), self.clock.now(), line_start)
+            except Exception as exc:
+                # The model server failed in the middle of the reply. What it
+                # had written whole ran or is running: finish it, and let the
+                # next turn go on from the new screen. Before the first line
+                # the turn is planned again instead (`run`).
+                if n_cmds == 0 or self._stopping() or blip_delay(exc) is None:
+                    raise
+                cut = parser.buffer.strip()
+                parser.buffer = ""
+                self.print(f"the reply broke off after {n_cmds} line(s): {error_text(exc, limit=200)}")
+                self._log("reply_broke_off", turn=turn, commands=n_cmds, error=error_text(exc, limit=500))
+                if self.on_step is not None:
+                    self.on_step(f"turn {turn}: the reply broke off after {n_cmds} lines; going on from there")
+                self.feedback.append(
+                    "Your last reply broke off half way. Only the lines listed as run did run; "
+                    "go on from the new screenshot."
+                )
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -2011,6 +2208,17 @@ class Brain:
         ttft = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
+        if self.on_step is not None and ttft is not None:
+            sent = "" if pt.headers_at is None else f", answer began {pt.headers_at - pt.request_start:.1f} s"
+            kb = sum(len(f.jpeg) for f in images) // 1024
+            # How many controls the model was given by number: without them it
+            # aims by eye, which is what a wrong click usually comes from.
+            listed = "no list" if table is None else f"{len(table)} controls"
+            self.on_step(
+                f"turn {turn}: planned in {ttft / 1000:.1f} s"
+                f" (ready after {(request_t - turn_t):.1f} s{sent}, {listed}, {len(images)} pictures {kb} KB, tokens {getattr(pt, 'input_tokens', None) or '?'} in,"
+                f" {getattr(pt, 'thought_tokens', None) or 0} thinking, {getattr(pt, 'output_tokens', None) or '?'} out)"
+            )
         self._log(
             "turn_done",
             turn=turn,
@@ -2030,6 +2238,8 @@ class Brain:
                 f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. "
                 "Look at the new screenshot and plan from there."
             )
+        if self._record is not None:
+            self._record.note = thought(parser.prose)
         if n_cmds == 0 and not cut and not skipped:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
@@ -2074,6 +2284,10 @@ class Brain:
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        newest = self.ring.newest()
+        if moved and self._plan_frame is not None and newest is not None:
+            did = effect(self._plan_frame, newest, self._clicked)
+            moved = did is None or not (did.nothing or did.tiny or did.busy)
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -2192,7 +2406,10 @@ class Brain:
         no_change = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
             changed = await self.ring.wait_change_after(
-                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+                self._last_dispatch_t,
+                self.cfg.app_response_timeout_s,
+                client_t=self._last_dispatch_client_t,
+                real=self._shows_effect,
             )
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
@@ -2208,10 +2425,104 @@ class Brain:
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
-                        "Verify the target position or try a different control."
+                        + (self._missed(cmd) or "Verify the target position or try a different control.")
                     )
+            if not no_change and self._last_mutating_cmd is not None:
+                await self._quiet(self._last_mutating_cmd)
             self._last_mutating_cmd = None
         return no_change
+
+    async def _quiet(self, cmd: Command) -> None:
+        """Wait (bounded) until the page or app that `cmd` brought has stopped
+        changing, so the next turn, or the judge, looks at the finished
+        screen. Small changes (a caret, a spinner) do not count."""
+        if cmd.verb == "open":
+            limit = QUIET_OPEN_S
+        elif cmd.verb in ("click", "double", "el_press") or (
+            cmd.verb == "press" and not set(cmd.args["keys"]) <= MODIFIER_KEYS
+        ):
+            limit = QUIET_PRESS_S
+        else:
+            return
+        end = self.clock.now() + limit
+        while (left := end - self.clock.now()) > 0 and not self._stopping():
+            last = self.ring.newest()
+            if last is None:
+                return
+            # A new app's window can take longer than one quiet gap to appear.
+            starting = cmd.verb == "open" and self._app_check() is not None
+            f = await self.ring.wait_for(
+                lambda f, last=last: f.seq > last.seq and f.changed and not self._small_change(f, last),
+                timeout=min(left, QUIET_S),
+            )
+            if f is None and not starting:
+                return
+
+    def _close_record(self) -> None:
+        """Move the last turn into the journal, with what came of it, and tell
+        the model about a step that ran but did not take effect."""
+        rec, self._record = self._record, None
+        if rec is None:
+            return
+        ran = "; ".join(self.confirmed[rec.confirmed0 :]) or "nothing"
+        line = f"Turn {rec.turn}: {rec.note + ' ' if rec.note else ''}Ran: {ran}"
+        if not self.cfg.dry_run and rec.changes0 is not None:
+            moved = getattr(self.ring, "changes", rec.changes0) > rec.changes0
+            now, did = self.ring.newest(), None
+            if moved and rec.frame is not None and now is not None:
+                did = effect(rec.frame, now, rec.clicks, rec.earlier)
+            came = did.words() if did else "the screen changed" if moved else "nothing on screen changed"
+            line += ". Then " + came
+            if self.on_step is not None and (verbs := [c.split(None, 1)[0] for c in self.confirmed[rec.confirmed0 :]]):
+                self.on_step(f"turn {rec.turn}: {', '.join(verbs)}: {came}")
+        self.journal.append(line)
+        typed, self._typed = self._typed, None
+        if self.cfg.dry_run:
+            return
+        if rec.opened and (why := self._app_check()):
+            self.feedback.append(f"After your open, {why}. It may still be starting: wait 1000 before you click.")
+        if typed is not None and (why := self._not_typed(typed, self.table)):
+            self.feedback.append(why)
+
+    def _not_typed(self, cmd: Command, table) -> str:
+        """After a `type` line: a message when the field it went to is listed
+        and does not hold the text. "" when it does, or nobody can tell."""
+        text = " ".join(str(cmd.args.get("text") or "").split()).casefold()
+        if table is None or len(text) < 3:
+            return ""
+        into = cmd.args.get("element") if cmd.verb == "el_type" else self.client_focus()
+        if not isinstance(into, dict) or into.get("role") not in TEXT_ROLES:
+            return ""
+        name = element_name(into)
+        same = [el for el in table.elements.values() if el.get("role") == into["role"] and element_name(el) == name]
+        if not name or len(same) != 1:
+            return ""
+        value = " ".join(str(same[0].get("value") or "").split()).casefold()
+        # Apps reformat a little (a phone number, a capital): the start is enough.
+        if len(value) >= FIELD_VALUE_MAX or text[:20] in value:
+            return ""
+        return (
+            f"{element_describe(same[0])} does not show the text you typed. Look where it went before you type "
+            "again: focus the right field first."
+        )
+
+    def _missed(self, cmd: Command) -> str:
+        """After a pixel click that changed nothing and hit no control: what
+        to do instead of guessing the same spot again. "" otherwise."""
+        if cmd.verb not in ("click", "double") or "x" not in cmd.args:
+            return ""
+        x, y = cmd.args["x"], cmd.args["y"]
+        on = self._hit(x, y)
+        if on is not None and on["role"] in aim.CONTROLS:
+            return ""
+        near = aim.nearby(self.table, x, y) if self.table is not None else []
+        if near:
+            names = ", ".join(f"#{n} {element_describe(el)}" for n, el in near)
+            return (
+                f"It hit no listed control. Nearest: {names}. "
+                "If you meant one of these, press it by its number in the current list."
+            )
+        return "It hit no listed control. Before clicking there again, inspect a small region around the target."
 
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
@@ -2223,7 +2534,10 @@ class Brain:
         if self._last_dispatch_t is None or self._seq_at_mutation is None:
             return None
         changed = await self.ring.wait_change_after(
-            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+            self._last_dispatch_t,
+            self.cfg.app_response_timeout_s,
+            client_t=self._last_dispatch_client_t,
+            real=self._shows_effect,
         )
         if changed is not None or self._moved_since_mutation(self._last_posted_client_t):
             return True
@@ -2244,16 +2558,60 @@ class Brain:
         changes = getattr(self.ring, "changes", 0)
         if c0 is None or changes <= c0:
             return False
-        if client_t is None or self._seq_at_mutation is None:
+        if self._seq_at_mutation is None:
             return True
         new = [f for f in self.ring.latest(1 << 16) if f.changed and f.seq > self._seq_at_mutation]
         if len(new) < changes - c0:
-            return True  # some fell out of the ring: their capture time is unknown
+            return True  # some fell out of the ring: what they showed is unknown
         for f in new:
             cap = f.meta.get("captured")
-            if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap >= client_t:
+            known = client_t is not None and isinstance(cap, (int, float)) and not isinstance(cap, bool)
+            if (not known or cap >= client_t) and self._shows_effect(f):
                 return True
         return False
+
+    def _click_points(self, cmd: Command) -> list[tuple[int, int]]:
+        """Where a command clicks, in frame pixels; [] for keys and the rest."""
+        a = cmd.args
+        if cmd.verb in ("click", "double") and "x" in a:
+            return [(a["x"], a["y"])]
+        if cmd.verb in ("el_press", "el_focus") and self.table is not None:
+            el = self.table.get(a.get("n"))
+            return [(el["x"] + el["w"] // 2, el["y"] + el["h"] // 2)] if el else []
+        return []
+
+    def _effect_at(self, f: Frame) -> Effect | None:
+        """What the last command had changed on screen by frame `f`; None
+        when that cannot be told."""
+        if self._before is None:
+            return None
+        key = (self._before.seq, f.seq)
+        if key not in self._effects:
+            self._effects[key] = effect(self._before, f, self._clicked, self._earlier)
+        return self._effects[key]
+
+    def _shows_effect(self, f: Frame) -> bool:
+        """Whether frame `f` shows that the last command did something. A
+        video that plays on somewhere else is no sign that a click landed."""
+        did = self._effect_at(f)
+        return did is None or not (did.nothing or (did.busy and did.near is False))
+
+    async def wait_settled(self) -> bool | None:
+        """`screen_moved`, and then until the page or app that the command
+        brought stands still. For direct lines (Live): nothing else waits
+        before the next one is aimed."""
+        cmd, moved = self._last_mutating_cmd, await self.screen_moved()
+        if cmd is not None and (moved or cmd.verb == "open"):
+            await self._quiet(cmd)
+            if not moved and self._moved_since_mutation(self._last_posted_client_t):
+                moved = True  # an app that took its time
+        return moved
+
+    def what_changed(self) -> Effect | None:
+        """What the last command has changed on screen until now; None when
+        that cannot be told."""
+        newest = self.ring.newest()
+        return self._effect_at(newest) if newest is not None else None
 
     async def _app_state(self, frame: Frame) -> str:
         """Element names and values for a step_done question, so a decider
@@ -2344,16 +2702,95 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
+        looks = self.judge is not None and not self.cfg.dry_run
+        if looks and cannot_see(self.decider):
+            return await self._judge_done(summary, frame)
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
-            return None
+            return await self._judge_done(summary, frame) if looks else None
         p = answers[0].probability
         self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
         return p
+
+    async def checking(self, on: bool) -> None:
+        """The judge looks at the screen now, or has finished: the app's brain
+        shows it on the companion."""
+
+    async def _judge_done(self, summary: str, frame: Frame) -> float | None:
+        """Show the judge the screen and the request; its verdict as a
+        probability. Anything but a yes is asked once more when the screen
+        moved on meanwhile: the page was still loading."""
+        await self.checking(True)
+        try:
+            verdict = await self._look(summary, frame)
+            if verdict is not None and verdict.answer != YES:
+                newer = await self.ring.wait_for(
+                    lambda f: f.seq > frame.seq and f.changed and not self._small_change(f, frame),
+                    timeout=JUDGE_AGAIN_S,
+                )
+                if newer is not None and not self._frames_held_now():
+                    verdict = await self._look(summary, self.ring.newest() or newer) or verdict
+        finally:
+            await self.checking(False)
+        self._judged = verdict
+        return None if verdict is None else verdict.probability
+
+    async def _look(self, summary: str, frame: Frame) -> Judgement | None:
+        assert self.judge is not None
+        t0 = time.perf_counter()
+        state = await self._app_state(frame)
+        verdict = await self.judge.done(
+            claim(
+                self.task,
+                said_done=summary,
+                commands=self.confirmed,
+                told=self.said[-3:],
+                front_app=self.frontmost_app(),
+                app_state=state.partition("): ")[2],
+            ),
+            frame,
+            self._first_frame,
+        )
+        ms = round((time.perf_counter() - t0) * 1000, 1)
+        self._log(
+            "judge",
+            backend=self.judge.name,
+            ms=ms,
+            answer=verdict.answer if verdict else None,
+            error=self.judge.error or None,
+        )
+        self.print(f"judge: {verdict.answer if verdict else 'no answer, ' + self.judge.error} ({ms:.0f} ms)")
+        return verdict
+
+    def _refused_done(self, p: float) -> tuple[str, str, bool]:
+        """After a done that was not confirmed: what the model is told, what
+        the user is told when the run ends on it, and whether it ends now."""
+        j = self._judged
+        if j is None:
+            return (
+                f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue.",
+                f"model said done but step_done p={p:.2f} < {self.cfg.done_threshold} "
+                "(the latest screenshot does not show the claimed effect; {why})",
+                False,
+            )
+        self._refusals += 1
+        # Claimed again without doing anything about it, or refused too often:
+        # more turns would only repeat steps that may have worked.
+        over = self._refusals >= MAX_REFUSALS or (self._refusals > 1 and self._acts == 0)
+        self._acts = 0
+        why = j.why()
+        return (
+            "You wrote done, but a second look at the screen says the task is not finished. "
+            + (f"{why}. " if why else "")
+            + "Do only what is missing. Never repeat a step that worked, and never send, submit, buy or delete "
+            "anything a second time. If the task is finished after all, reply with done alone.",
+            "the screen does not show it as finished" + (f". {why}" if why else ""),
+            over,
+        )
 
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
@@ -2398,7 +2835,7 @@ class Brain:
         result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
-        blip_retried = False  # this turn was already planned again after a model blip
+        blips = 0  # how often this turn was planned again after a model blip
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -2416,7 +2853,9 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if self._taken_over:  # a line the app refused also ends the turn; its own hint says why
+                    self._taken_over = False
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2429,6 +2868,7 @@ class Brain:
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
+                and not (self.judge is not None and cannot_see(self.decider))  # it would answer with a constant
                 and not self.cfg.dry_run
             ):
                 # Overlap: the planner starts on the same frame while step_done
@@ -2484,17 +2924,21 @@ class Brain:
                     )
                     turn -= 1  # the same turn again
                     continue
-                wait = blip_delay(exc) if self._model_failed else None
-                if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:
+                wait = blip_delay(exc, blips) if self._model_failed else None
+                if wait is not None and self._turn_commands == 0 and not self.killswitch.stopped:
                     # A model blip (busy, a 5xx, a timeout, a dropped stream)
                     # before any line of this turn went to the dispatcher:
-                    # nothing ran, so planning the turn once more is safe.
-                    # Once per turn; a second failure ends the run below.
-                    blip_retried = True
+                    # nothing ran, so planning the turn again is safe, some times
+                    # (`blip_delay`); then the run ends below.
+                    blips += 1
                     self.print(
-                        f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:g} s"
+                        f"model call failed ({error_text(exc, limit=200)}); trying this turn again in {wait:g} s"
                     )
                     self._log("turn_retry", turn=turn, error=error_text(exc, limit=500), wait_s=wait)
+                    if self.on_step is not None:
+                        self.on_step(
+                            f"turn {turn}: the model call failed ({error_text(exc, limit=120)}); retry {blips}"
+                        )
                     await self._blip_sleep(wait)
                     if self.killswitch.stopped:
                         result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
@@ -2507,7 +2951,7 @@ class Brain:
                     continue
                 result.status, result.error = "error", error_text(exc)
                 if self._model_failed and (step := next_step(exc)):
-                    tried = " after one retry" if blip_retried else ""
+                    tried = " after one retry" if blips == 1 else f" after {blips} retries" if blips else ""
                     result.error = f"{step} (the model call failed{tried}: {error_text(exc, limit=200)})"
                 if unreadable and reread:
                     result.error = (
@@ -2517,7 +2961,7 @@ class Brain:
                 if self._model_failed:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
-            reread = blip_retried = False
+            reread, blips = False, 0
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
@@ -2563,34 +3007,34 @@ class Brain:
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
-                    result.error = (
-                        f"model said done but the app held the screen until the deadline ({self._verify_held}), "
-                        "so it was not checked"
-                        if self._verify_held
-                        else "model said done but step_done returned no verdict"
-                    )
+                    if self._verify_held:
+                        result.error = (
+                            f"model said done but the app held the screen until the deadline ({self._verify_held}), "
+                            "so it was not checked"
+                        )
+                    elif self.judge is not None and self.judge.error:
+                        result.error = f"model said done but the look at the screen gave no answer ({self.judge.error})"
+                    else:
+                        result.error = "model said done but step_done returned no verdict"
                     break
                 if p is not None and p < self.cfg.done_threshold:
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
-                        self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
-                        self.feedback.append(
-                            f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
-                        )
+                    told, error, over = self._refused_done(p)
+                    if not self.cfg.dry_run and turn < self.cfg.max_turns and not over:
+                        self.print(f"not done yet: p={p:.2f} < {self.cfg.done_threshold}, continuing")
+                        self.feedback.append(told)
                         self._done_summary = None
                         continue
                     why = "dry-run: the screen never changes" if self.cfg.dry_run else "no turns left"
                     result.status = "unverified"
                     result.summary = summary
-                    result.error = (
-                        f"model said done but step_done p={p:.2f} < {self.cfg.done_threshold} "
-                        f"(the latest screenshot does not show the claimed effect; {why})"
-                    )
+                    result.error = error.replace("{why}", why)
                     break
                 result.status, result.summary = "done", summary
+                result.unseen = self._judged is not None and self._judged.answer == UNSURE
                 break
             # Let the screen react before the next observation.
             await self._settle()

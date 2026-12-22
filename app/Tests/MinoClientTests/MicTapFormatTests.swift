@@ -1,4 +1,5 @@
 import AVFoundation
+import MinoCatch
 import Testing
 @testable import MinoClient
 
@@ -37,5 +38,19 @@ import Testing
         let samples = try #require(PCMConverter(from: tap)).convert(input)
         #expect(samples.count >= 960)  // at least one 40 ms packet at 24 kHz
         #expect(AudioLevel.rms(samples) > 0.1)
+    }
+
+    /// AVFAudio raises an exception where Swift expects an error, and the app
+    /// was gone: on a Mac without a microphone, each time Mino asked something
+    /// out loud and then listened. No device is opened here.
+    @Test func aTapThatCannotBeInstalledIsAnErrorNotACrash() throws {
+        let engine = AVAudioEngine(), mixer = AVAudioMixerNode()
+        engine.attach(mixer)
+        let good = try format(48_000, 1)
+        #expect(MinoInstallTap(mixer, 0, 1024, good, { _, _ in }) == nil)
+        let why = try #require(MinoInstallTap(mixer, 0, 1024, good, { _, _ in }))  // a second tap on one bus
+        #expect(!why.isEmpty)
+        #expect(MicrophoneError.refused(why).errorDescription?.contains(why) == true)
+        mixer.removeTap(onBus: 0)
     }
 }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The drop's body: sky-blue glass, or amber and rose when a state needs it.
+/// The drop's body: sky-blue glass, rose for an error.
 public struct GlassDrop: View {
     var state: BuddyState = .idle
     public init(state: BuddyState = .idle) { self.state = state }
@@ -27,6 +27,10 @@ struct BuddyFace: View {
     let eyes: Eyes
     /// Half the width of the smile.
     var smile: Double = 6
+    /// It has a question: a "?" next to it.
+    var asks = false
+    /// It says the question now, so the mouth moves.
+    var talks = false
     var mood: BuddyMood = .awake
     var time: Double = 0
     var still = false
@@ -50,6 +54,7 @@ struct BuddyFace: View {
             c.translateBy(x: -Self.logo.x, y: -Self.logo.y)
             face(&c)
             guard extras else { return }
+            if asks { question(&c) }
             switch mood {
             case .asleep(let t): bubble(&c, still ? 1 : BuddyRest.bubble(t)); zs(&c)
             case .woken(let t) where !still: pop(&c, t)
@@ -83,6 +88,13 @@ struct BuddyFace: View {
             }
         }
         var m = Path()
+        if talks {
+            // Open and shut like syllables, never quite the same twice.
+            let open = still ? 0.6 : abs(sin(time * 9.1)) * (0.65 + 0.35 * sin(time * 3.7))
+            let h = 5 + 13 * open, w = 19 - 4 * open
+            c.fill(Path(ellipseIn: CGRect(x: 122 - w / 2, y: 157 - h / 2, width: w, height: h)), with: .color(Self.navy))
+            return
+        }
         m.move(to: CGPoint(x: 122 - smile, y: 153))
         m.addQuadCurve(to: CGPoint(x: 122 + smile, y: 153), control: CGPoint(x: 122, y: 153 + smile * 1.25))
         c.stroke(m, with: .color(Self.navy), style: StrokeStyle(lineWidth: 7, lineCap: .round))
@@ -95,6 +107,18 @@ struct BuddyFace: View {
         let p = Path(ellipseIn: CGRect(x: at.x - r, y: at.y - r, width: 2 * r, height: 2 * r))
         c.fill(p, with: .color(Self.pale.opacity(0.94)))
         c.stroke(p, with: .color(Self.edge), lineWidth: 3.5)
+    }
+
+    /// A "?" where the z's float in its sleep.
+    func question(_ c: inout GraphicsContext) {
+        let y = 34 + (still ? 0 : 3 * sin(2 * .pi * time / 1.8)), x = 200.0
+        var p = Path()
+        p.move(to: CGPoint(x: x - 15, y: y - 8))
+        p.addCurve(to: CGPoint(x: x + 14, y: y - 6), control1: CGPoint(x: x - 13, y: y - 28), control2: CGPoint(x: x + 14, y: y - 28))
+        p.addCurve(to: CGPoint(x: x, y: y + 16), control1: CGPoint(x: x + 14, y: y + 5), control2: CGPoint(x: x, y: y + 4))
+        p.move(to: CGPoint(x: x, y: y + 33))
+        p.addLine(to: CGPoint(x: x, y: y + 33.5))
+        outlined(&c, p, 10, 1)
     }
 
     /// Three short lines where the bubble popped.

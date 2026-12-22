@@ -66,12 +66,12 @@ def test_a_drawing_path_in_the_prompt_parses_and_runs_as_a_drag():
 # ---------------------------------------------------------------- turn limit
 
 
-def test_drive_gets_ten_turns_and_other_modes_keep_six():
+def test_drive_gets_thirty_turns_and_other_modes_twelve():
     cfg = Config()
-    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (6, 10)
-    assert cfg.turns_for("drive") == 10
+    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (12, 30)
+    assert cfg.turns_for("drive") == 30
     for mode in ("dry-run", "background", "guide"):
-        assert cfg.turns_for(mode) == 6
+        assert cfg.turns_for(mode) == 12
 
 
 @pytest.mark.parametrize("turns", [1, 4, 6, 25])
@@ -109,11 +109,11 @@ def _session(mode, **cfg):
 @pytest.mark.parametrize(
     "mode, cfg, turns",
     [
-        ("drive", {}, 10),
-        ("background", {}, 6),
-        ("dry-run", {}, 6),
+        ("drive", {}, 30),
+        ("background", {}, 12),
+        ("dry-run", {}, 12),
         ("drive", {"max_turns": 5}, 5),
-        ("background", {"max_turns": 12}, 12),
+        ("background", {"max_turns": 7}, 7),
     ],
 )
 def test_the_app_session_gives_the_brain_the_modes_turn_limit(mode, cfg, turns):
@@ -127,24 +127,24 @@ def test_the_app_session_gives_the_brain_the_modes_turn_limit(mode, cfg, turns):
     assert asyncio.run(run()) == turns
 
 
-# ----------------------------------------- runaway runs still stop at 10 turns
+# ----------------------------------------- runaway runs still stop at the limit
 
 
-def test_the_repeat_detector_still_stops_a_ten_turn_run_at_turn_three():
+def test_the_repeat_detector_still_stops_a_long_run_at_turn_three():
     brain, provider, backend, _ = _live("click 746 519\n", max_turns=DRIVE_MAX_TURNS)
     result = asyncio.run(brain.run("open the video"))
     assert result.status == "stuck" and result.turns == 3
     assert len(provider.calls) == 3 and _clicks(backend) == 2
 
 
-def test_a_run_that_keeps_changing_the_screen_stops_at_ten_turns():
+def test_a_run_that_keeps_changing_the_screen_stops_at_the_limit():
     brain, _, backend, _ = _live("click 900 700\n", max_turns=DRIVE_MAX_TURNS)
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("finish the setup wizard"))
-    assert result.status == "max_turns" and result.turns == 10 and _clicks(backend) == 10
+    assert result.status == "max_turns" and result.turns == _clicks(backend) == DRIVE_MAX_TURNS
 
 
-def test_esc_twice_stops_a_ten_turn_run():
+def test_esc_twice_stops_a_long_run():
     brain, _, backend, _ = _live("click 900 700\n", max_turns=DRIVE_MAX_TURNS)
     _screen_moves_after_each_action(brain)
 
@@ -167,7 +167,7 @@ def test_esc_twice_stops_a_ten_turn_run():
 
 def test_the_apps_esc_twice_stops_a_drive_task_with_the_default_turns():
     """The app reports Esc twice as computer.input.nack scope=escape; the
-    session cancels the running Drive task long before turn 10."""
+    session cancels the running Drive task long before its last turn."""
 
     async def run():
         s = _session("drive")
@@ -185,7 +185,7 @@ def test_the_apps_esc_twice_stops_a_drive_task_with_the_default_turns():
 
         s.emit, s.request = emit, request
         try:
-            brain = s.brain(model=FakeProvider(script=[f"click {10 * i} 10\n" for i in range(1, 20)]))
+            brain = s.brain(model=FakeProvider(script=[f"click {10 * i} 10\n" for i in range(1, 30)]))
             assert brain.cfg.max_turns == DRIVE_MAX_TURNS
             s.job = asyncio.create_task(brain.run("click along the row"))
             await asyncio.gather(s.job, return_exceptions=True)

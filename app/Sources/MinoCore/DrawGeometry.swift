@@ -464,31 +464,19 @@ public enum OverlayGeometry {
 
 // MARK: - Capture: which of our own windows the model sees
 
-/// What the full-display capture filter does with Mino's own windows.
-public enum OwnWindowFilter: Equatable, Sendable {
-    /// Leave out Mino's app, except these windows (the drawing layer).
-    case excludeApp(except: [UInt32])
-    /// Show Mino's windows, except these.
-    case excludeWindows([UInt32])
+/// What the full-display capture filter does with Mino's own windows: it
+/// leaves them out, except the drawing layer while the model checks its
+/// drawings. The companion, its cards and the popover cover what is behind
+/// them, and the companion is always moving: with them in the pictures the
+/// model aimed at Mino, and every picture counted as "the screen changed".
+public struct OwnWindowFilter: Equatable, Sendable {
+    /// Mino's windows that stay in the frames.
+    public let except: [UInt32]
 
-    /// `includeOwn`: the user lets the model see Mino (popover, companion).
-    /// `drawVisible`: the model sees its own drawings (default on).
-    public static func choose(includeOwn: Bool, drawVisible: Bool, drawWindows: [UInt32]) -> OwnWindowFilter {
-        switch (includeOwn, drawVisible) {
-        case (false, true): return .excludeApp(except: drawWindows)
-        case (false, false): return .excludeApp(except: [])
-        case (true, true): return .excludeWindows([])
-        case (true, false): return .excludeWindows(drawWindows)
-        }
-    }
+    public init(drawVisible: Bool, drawWindows: [UInt32]) { except = drawVisible ? drawWindows : [] }
 
     /// True when a window with this id ends up in the frames.
-    public func shows(_ id: UInt32, isOurs: Bool) -> Bool {
-        switch self {
-        case .excludeApp(let except): return !isOurs || except.contains(id)
-        case .excludeWindows(let ids): return !ids.contains(id)
-        }
-    }
+    public func shows(_ id: UInt32, isOurs: Bool) -> Bool { !isOurs || except.contains(id) }
 }
 
 // MARK: - The answer card's text

@@ -406,6 +406,8 @@ APP_PROVIDERS = {
 # Set by Mino.app on the brain it starts: the key env var names it supplied
 # from the Keychain (names only, never values). Present = the app started us.
 APP_KEYS_ENV = "MINO_APP_KEYS"
+# The names of keys that are saved but that macOS did not let the app read.
+APP_KEYS_REFUSED_ENV = "MINO_APP_KEYS_REFUSED"
 
 
 def app_keychain_service() -> str:
@@ -900,6 +902,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
     from .brain import Brain, BrainConfig, Printer, timing_table
+    from .brain.judge import judge_for
     from .capture.backends import make_backend
     from .capture.capturer import Capturer
     from .capture.displays import cursor_position, pick_display
@@ -1005,6 +1008,7 @@ async def _run_async(args, cfg: Config) -> int:
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
+        judge=judge_for(provider) if live else None,
         config=BrainConfig(
             max_turns=cfg.turns_for("drive" if live else "dry-run"),
             max_seconds=cfg.max_seconds,
@@ -1745,7 +1749,12 @@ def serve_notes(cfg: Config) -> list[str]:
     key_vendor = _key_vendor(cfg.provider)
     if not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
-        if from_app is not None:
+        if env in os.environ.get(APP_KEYS_REFUSED_ENV, "").split(","):
+            notes.append(
+                f"model {cfg.provider} needs {env}, which is saved, but macOS did not let Mino.app read it: "
+                "tasks will fail until you quit Mino, open it again and choose Always Allow when macOS asks"
+            )
+        elif from_app is not None:
             notes.append(
                 f"model {cfg.provider} needs {env}, which is not saved in Mino.app: tasks will fail "
                 "until you paste it in Settings > Models or pick another model"

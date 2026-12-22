@@ -1,4 +1,5 @@
 import AppKit
+import MinoCore
 import SwiftUI
 
 /// The Drop, the outline of Mino's logo: a round part (`radius` at `center` in
@@ -23,18 +24,13 @@ public struct DropShape: Shape {
     }
 }
 
-/// Inner glyph, in place of the face: pause bars or "!".
+/// Inner glyph, in place of the face: "!".
 struct BuddyGlyph: View {
     let state: BuddyState
     var k: CGFloat = 1
     var body: some View {
         Group {
             switch state {
-            case .paused, .waiting:
-                HStack(spacing: 2.2 * k) {
-                    RoundedRectangle(cornerRadius: 0.8 * k).frame(width: 2.2 * k, height: 7 * k)
-                    RoundedRectangle(cornerRadius: 0.8 * k).frame(width: 2.2 * k, height: 7 * k)
-                }
             case .error:
                 Text("!").font(.system(size: 10 * k, weight: .heavy))
             default:
@@ -55,11 +51,12 @@ public struct BuddyView: View {
     public var breath: Double = 0
     public var burst: Double? = nil  // seconds since a done burst started
     public var mood: BuddyMood = .awake  // only while idle
+    public var ask = AskPhase.buttons  // only while waiting
     /// Drawn at this size, not zoomed to it, so it stays sharp.
     public var size: CGFloat = Theme.Buddy.size
 
     public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0, burst: Double? = nil,
-                mood: BuddyMood = .awake, size: CGFloat = Theme.Buddy.size)
+                mood: BuddyMood = .awake, ask: AskPhase = .buttons, size: CGFloat = Theme.Buddy.size)
     {
         self.size = size
         self.state = state
@@ -68,7 +65,11 @@ public struct BuddyView: View {
         self.breath = breath
         self.burst = burst
         self.mood = state == .idle ? mood : .awake
+        self.ask = state == .waiting ? ask : .buttons
     }
+
+    /// The microphone is open: for a request, or for an answer.
+    var hears: Bool { state == .listening || ask == .listening || ask == .hearing }
 
     /// Nil when a glyph stands in for the face.
     var face: BuddyFace? {
@@ -77,7 +78,16 @@ public struct BuddyView: View {
             BuddyFace(eyes: e, smile: smile, mood: mood, time: time, still: still)
         }
         switch state {
-        case .waiting, .paused, .error: return nil
+        case .error: return nil
+        case .waiting:  // it looks at you, and waits for a word
+            var f = make(ask == .checking ? .open(CGVector(dx: 5, dy: -9)) : ask == .hearing ? .happy : .open(CGVector(dx: 0, dy: -4)), 7)
+            f.asks = true
+            f.talks = ask == .asking
+            return f
+        case .paused:  // it keeps still: no blink, no bubble
+            var f = make(.shut, 6)
+            f.still = true
+            return f
         case .listening, .done: return make(.happy, 12)
         case .thinking: return make(.open(CGVector(dx: still ? 5 : 6 * sin(2 * .pi * time / 2.4), dy: -9)), 5)
         case .working: return make(.open(.zero), 9)
@@ -96,7 +106,8 @@ public struct BuddyView: View {
     var lean: Double {
         guard !Theme.Motion.reduce else { return 0 }
         switch (state, mood) {
-        case (.listening, _): return (3 + 5 * min(1, micLevel)) * sin(2 * .pi * time / 1.6)
+        case (.waiting, _) where !hears: return 7 + 1.5 * sin(2 * .pi * time / 3.6)  // a tilted, asking head
+        case (.listening, _), (.waiting, _): return (3 + 5 * min(1, micLevel)) * sin(2 * .pi * time / 1.6)
         case (.idle, .music): return 7 * sin(2 * .pi * time / 1.44)
         case (.idle, .asleep(let t)): return 6 * min(1, t / 1.5)
         default: return 0
@@ -111,7 +122,6 @@ public struct BuddyView: View {
 
     var glow: (Color, CGFloat, CGFloat) {
         switch state {
-        case .waiting, .paused: return (Theme.Palette.hold.opacity(0.45), 7, 4)
         case .error: return (Theme.Palette.cutaway.opacity(0.4), 6, 4)
         case .working: return (Theme.Palette.canopy.opacity(0.55), 10, 6)
         default: return (Theme.Palette.canopy.opacity(0.40), 6, 4)
@@ -121,7 +131,7 @@ public struct BuddyView: View {
     public var body: some View {
         let reduce = Theme.Motion.reduce, k = size / Theme.Buddy.size
         ZStack {
-            if state == .listening {
+            if hears {
                 let lv = micLevel
                 Circle().stroke(Theme.Palette.canopy, lineWidth: 1.6 * k)
                     .frame(width: 22 * k, height: 22 * k)
@@ -175,7 +185,7 @@ public struct BuddyView: View {
 }
 
 extension BuddyState {
-    var usesCanopy: Bool { !(self == .waiting || self == .paused || self == .error) }
+    var usesCanopy: Bool { self != .error }
 }
 
 /// A light band sweeping across at 115 degrees every 1.1 s.
@@ -249,57 +259,110 @@ public struct LabelPill: View {
     }
 }
 
-/// Countdown ring + summary + Cancel / Now. Replaces the label pill.
+/// A critical step waits for the user. It replaces the label pill: the question
+/// in plain words, what to do about it, the exact step, and No / Yes. The
+/// ring is the time left to answer; its icon says whether Mino speaks, listens
+/// or reads the answer. An older brain sends no question: then the step is the
+/// headline.
 public struct ConfirmPill: View {
     public let summary: String
     public let remaining: Double
     public let total: Double
+    public var question: ConfirmRequest.Question?
+    public var phase = AskPhase.buttons
+    public var heard: String?
+    public var micLevel = 0.0
     public var hovering = false
     public var onApprove: (BuddyModel.ConfirmSource) -> Void
     public var onCancel: () -> Void
 
-    public init(summary: String, remaining: Double, total: Double, hovering: Bool = false,
+    public init(summary: String, remaining: Double, total: Double, question: ConfirmRequest.Question? = nil,
+                phase: AskPhase = .buttons, heard: String? = nil, micLevel: Double = 0, hovering: Bool = false,
                 onApprove: @escaping (BuddyModel.ConfirmSource) -> Void, onCancel: @escaping () -> Void)
     {
         self.summary = summary
         self.remaining = remaining
         self.total = total
+        self.question = question
+        self.phase = phase
+        self.heard = heard
+        self.micLevel = micLevel
         self.hovering = hovering
         self.onApprove = onApprove
         self.onCancel = onCancel
     }
 
+    var secs: Int { Int(remaining.rounded(.up)) }
+    var lang: String { question?.lang ?? "en" }
+    var caption: String { AskWords.caption(phase, lang: lang, heard: heard) }
+    var no: String { question == nil ? "Cancel" : AskWords.no(lang) }
+    var yes: String { question == nil ? "Do it" : AskWords.yes(lang) }
+
     public var body: some View {
-        let secs = Int(remaining.rounded(.up))
-        HStack(spacing: 8) {
-            ZStack {
-                Circle().stroke(hovering ? Theme.Palette.hold.opacity(0.2) : Theme.Palette.ink.opacity(0.12), lineWidth: 2.2)
-                Circle().trim(from: 0, to: total > 0 ? remaining / total : 0)
-                    .stroke(Theme.Palette.hold, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                Text("\(secs)").font(Theme.Typography.monoStrong).foregroundStyle(Theme.Palette.ink)
+        HStack(spacing: 16) {
+            HStack(spacing: 10) {
+                ring
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(question?.text ?? summary)
+                        .font(Theme.Typography.headline).foregroundStyle(Theme.Palette.ink)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    Text(caption).font(Theme.Typography.callout).foregroundStyle(Theme.Palette.ink2).lineLimit(1)
+                    if question != nil {
+                        // "Step:" because "press return" alone reads like something to do.
+                        Text("Step: \(summary)").font(Theme.Typography.mono).foregroundStyle(Theme.Palette.ink2)
+                            .lineLimit(1).truncationMode(.middle).help(summary)
+                    }
+                }
+                .frame(maxWidth: 300, alignment: .leading)
             }
-            .frame(width: 22, height: 22)
-            Text(summary).font(Theme.Typography.label).foregroundStyle(Theme.Palette.ink).lineLimit(1)
-            Text("in \(secs) s").font(Theme.Typography.callout.monospacedDigit()).foregroundStyle(Theme.Palette.ink2)
-            Rectangle().fill(Theme.Palette.hairlineStrong).frame(width: 0.5, height: 18)
-            Button("Cancel", action: onCancel)
-                .buttonStyle(PillTextButton(color: Theme.Palette.ink, filled: true))
-                .keyboardShortcut(.cancelAction)
-            // No Return shortcut: a Return still on its way from the agent's
-            // own typed line must never approve. Esc still cancels.
-            Button("Now") { onApprove(Self.buttonSource()) }
-                .buttonStyle(PillTextButton(color: Theme.Palette.canopy, filled: false))
+            HStack(spacing: 8) {
+                Button(no, action: onCancel)
+                    .buttonStyle(PillTextButton(prominent: false))
+                    .keyboardShortcut(.cancelAction)
+                // No Return shortcut: a Return still on its way from the agent's
+                // own typed line must never approve. Esc still says no.
+                Button(yes) { onApprove(Self.buttonSource()) }
+                    .buttonStyle(PillTextButton(prominent: true))
+            }
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 6)
-        .frame(height: 34)
-        .floatingSurface(Capsule(), material: .ultraThinMaterial)
+        .padding(.leading, 12)
+        .padding(.trailing, 12)
+        .padding(.vertical, 10)
+        .floatingSurface(RoundedRectangle(cornerRadius: 18, style: .continuous), material: .ultraThinMaterial)
         .fixedSize()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Mino wants to \(summary.lowercased()) in \(secs) seconds")
-        .accessibilityAction(named: "Cancel", onCancel)
-        .accessibilityAction(named: "Do it now") { onApprove(.accessibility) }
+        .accessibilityLabel("\(question?.text ?? "Mino wants to \(summary.lowercased()).") \(caption). \(secs) seconds left")
+        .accessibilityAction(named: no, onCancel)
+        .accessibilityAction(named: yes) { onApprove(.accessibility) }
+    }
+
+    /// The time left, around what Mino does now.
+    var ring: some View {
+        ZStack {
+            // The user's voice: it grows while somebody speaks.
+            Circle().fill(Theme.Palette.canopy.opacity(phase == .listening || phase == .hearing ? 0.16 : 0))
+                .scaleEffect(Theme.Motion.reduce ? 1 : 1 + 0.28 * min(1, micLevel))
+            Circle().stroke(Theme.Palette.ink.opacity(0.12), lineWidth: 2.5)
+            Circle().trim(from: 0, to: total > 0 ? min(1, remaining / total) : 0)
+                .stroke(Theme.Palette.canopy.opacity(hovering ? 0.5 : 1), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            if let icon {
+                Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.Palette.canopy)
+            } else {
+                Text("\(secs)").font(Theme.Typography.monoStrong).foregroundStyle(Theme.Palette.ink)
+            }
+        }
+        .frame(width: 30, height: 30)
+        .animation(.easeOut(duration: Theme.Duration.fast), value: phase)
+    }
+
+    var icon: String? {
+        switch phase {
+        case .asking: return "speaker.wave.2.fill"
+        case .listening, .hearing: return "mic.fill"
+        case .checking: return "ellipsis"
+        case .buttons: return nil
+        }
     }
 
     /// A click, or a key on the focused button (full keyboard access).
@@ -312,15 +375,17 @@ public struct ConfirmPill: View {
 }
 
 struct PillTextButton: ButtonStyle {
-    let color: Color
-    let filled: Bool
+    let prominent: Bool
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
         configuration.label
-            .font(Theme.Typography.label)
-            .foregroundStyle(color)
-            .padding(.horizontal, 9)
-            .frame(height: 22)
-            .background(Capsule().fill(filled ? Theme.Palette.ink.opacity(configuration.isPressed ? 0.14 : 0.07) : .clear))
+            .font(Theme.Typography.headline)
+            .foregroundStyle(prominent ? .white : Theme.Palette.ink)
+            .frame(minWidth: 28)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(Capsule().fill(prominent ? (pressed ? Theme.Palette.actionDeep : Theme.Palette.action)
+                : Theme.Palette.ink.opacity(pressed ? 0.16 : 0.08)))
             .contentShape(Capsule())
     }
 }

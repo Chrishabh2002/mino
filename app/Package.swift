@@ -49,10 +49,12 @@ let package = Package(
     targets: [
         // Pure Foundation: protocol, parser, mapping, event planning, kill switch.
         .target(name: "MinoCore", swiftSettings: v5),
+        // Objective-C, for the one thing Swift cannot do: catch an exception.
+        .target(name: "MinoCatch", linkerSettings: [.linkedFramework("AVFAudio")]),
         // macOS frameworks: capture, audio, executor, input tap, overlay, session.
         .target(
             name: "MinoClient",
-            dependencies: ["MinoCore"],
+            dependencies: ["MinoCore", "MinoCatch"],
             swiftSettings: v5,
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),

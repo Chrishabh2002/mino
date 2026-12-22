@@ -285,6 +285,12 @@ public final class SecureFieldMask: @unchecked Sendable {
         var children: (E) -> AXRead<[E]>
         var search: (E) -> AXRead<[E]>  // text fields under a page; absent when the browser does not support it
         var now: () -> Double
+        /// Runs the reads of one app where they are safe. Accessibility answers
+        /// questions about our own process on the thread that asks: SwiftUI's
+        /// tree walked from the probe's queue, while main changed it, corrupted
+        /// memory and took Mino down a few commands later. Our own app is
+        /// therefore read on main; every other app answers from its own process.
+        var onOwner: (E, () -> FocusedField) -> FocusedField = { _, read in read() }
     }
 
     /// The focused field for `scope`. The whole screen asks the focused
@@ -315,6 +321,12 @@ public final class SecureFieldMask: @unchecked Sendable {
             }
         case .app(let pid): app = .value(ax.app(pid))
         }
+        guard case .value(let a) = app else { return focusedField(in: app, fallback: fallback, ax) }
+        return ax.onOwner(a) { focusedField(in: app, fallback: fallback, ax) }
+    }
+
+    /// The focused field of the app that was asked for, or why there is none.
+    private static func focusedField<E>(in app: AXRead<E>, fallback: Bool, _ ax: AXOps<E>) -> FocusedField {
         let focus: AXRead<E>
         switch app {
         case .value(let a):
@@ -572,7 +584,12 @@ public final class SecureFieldMask: @unchecked Sendable {
             return .value(arr)
         },
         search: { searchTextFields($0) },
-        now: { ProcessInfo.processInfo.systemUptime })
+        now: { ProcessInfo.processInfo.systemUptime },
+        onOwner: { app, read in
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(app, &pid) == .success, pid == getpid(), !Thread.isMainThread else { return read() }
+            return DispatchQueue.main.sync(execute: read)
+        })
 
     // MARK: - One web page
 

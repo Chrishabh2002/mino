@@ -626,6 +626,34 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     return out
 
 
+def rescale(cmd: Command, shown: tuple[int, int], frame: tuple[int, int]) -> Command:
+    """A line written in the pixels of a smaller picture of the frame
+    (`shown`, its width and height), in the frame's own pixels."""
+    if shown == frame or (cmd.verb not in COORD_VERBS and cmd.verb not in draw.DRAW_VERBS):
+        return cmd
+    (sw, sh), (w, h) = shown, frame
+
+    def at(v: int, small: int, full: int) -> int:
+        """The middle of a small pixel, so a click keeps to what it was on."""
+        return max(0, min(full - 1, int((v + 0.5) * full / small)))
+
+    a = dict(cmd.args)
+    for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
+        if kx in a:
+            a[kx], a[ky] = at(a[kx], sw, w), at(a[ky], sh, h)
+    if "w" in a:
+        a["w"], a["h"] = max(1, round(a["w"] * w / sw)), max(1, round(a["h"] * h / sh))
+    if "r" in a:
+        a["r"] = max(1, round(a["r"] * (w + h) / (sw + sh)))
+    if "pts" in a:
+        a["pts"] = [[at(x, sw, w), at(y, sh, h)] for x, y in a["pts"]]
+    if "moves" in a:
+        a["moves"] = [[round(dx * w / sw), round(dy * h / sh)] for dx, dy in a["moves"]]
+    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.as_written)
+    out.raw = format_command(out)
+    return out
+
+
 @dataclass
 class LineParser:
     """Feed streamed text; get complete, validated commands back immediately.

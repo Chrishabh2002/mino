@@ -11,6 +11,8 @@ API_VERSION = "2023-06-01"
 # Thinking tokens count toward max_tokens, so a model that always thinks gets
 # this much room on top of the turn's own budget; unused room costs nothing.
 THINKING_HEADROOM = 2048
+# The same above the lowest effort.
+HARD_HEADROOM = 8192
 
 
 def default_thinking(model: str) -> dict:
@@ -30,6 +32,14 @@ def default_thinking(model: str) -> dict:
     if model.startswith(("claude-opus-5", "claude-fable-5", "claude-mythos-5")):
         return {"output_config": {"effort": "low"}}
     return {}
+
+
+def hard_thinking(model: str) -> dict:
+    """The fields for a step after a mistake: these models may think first,
+    at medium effort. Earlier and unknown models keep `default_thinking`."""
+    if model.startswith(("claude-haiku-5", "claude-sonnet-5", "claude-opus-5", "claude-fable-5", "claude-mythos-5")):
+        return {"output_config": {"effort": "medium"}}
+    return default_thinking(model)
 
 
 def build_payload(
@@ -55,7 +65,8 @@ def build_payload(
     if thinking:
         payload.update(thinking)
         if "output_config" in thinking:
-            payload["max_tokens"] = max_tokens + THINKING_HEADROOM
+            hard = thinking["output_config"].get("effort") != "low"
+            payload["max_tokens"] = max_tokens + (HARD_HEADROOM if hard else THINKING_HEADROOM)
     return payload
 
 
@@ -81,7 +92,12 @@ class AnthropicProvider:
         self._key = api_key
         self.base_url = base_url
         self.thinking = default_thinking(model)
+        self._may_think = True  # until the server refuses the fields
         self.timing = StreamTiming()
+
+    def think(self, effort: str) -> None:
+        if self._may_think:
+            self.thinking = hard_thinking(self.model) if effort == "hard" else default_thinking(self.model)
 
     async def stream(
         self,
@@ -107,7 +123,7 @@ class AnthropicProvider:
         self.timing = StreamTiming()
         async for text in self._events(headers, payload):
             yield text
-        self.thinking = {}
+        self.thinking, self._may_think = {}, False
 
     async def _events(self, headers: dict[str, str], payload: dict) -> AsyncIterator[str]:
         done = False

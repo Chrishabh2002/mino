@@ -115,6 +115,14 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
                 .disabled(!state.showBuddy)
                 Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                Toggle(isOn: $state.glowOn) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Light up the screen's edges while Mino works")
+                        Text("You see at a glance that a task is running. The model never sees this light.")
+                            .font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
+                .disabled(!state.showBuddy)
             }
             Section(header: FormHeader("Drawing on screen")) {
                 Toggle(isOn: $state.drawingOn) {
@@ -127,7 +135,7 @@ struct SettingsView: View {
                 Toggle(isOn: $state.drawingsVisible) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Let the model see its drawings")
-                        Text("On: the drawings are in the screenshots, so the model can check where it drew. Private mode never includes them.")
+                        Text("On: in Guide, the drawings are in the screenshots, so the model can check where it drew. In the other modes they never are: they would cover what Mino clicks. Private mode never includes them.")
                             .font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
@@ -158,11 +166,23 @@ struct SettingsView: View {
                     Text("Off: Mino asks only before quitting an app or closing a window or tab.").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
+            Toggle(isOn: Binding(get: { state.askAloud }, set: { state.askAloud = $0 })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ask out loud, and listen for my yes or no")
+                    Text("The microphone opens only after a question, until you answer. Off: you answer with the buttons.")
+                        .font(T.callout).foregroundStyle(P.ink2)
+                }
+            }
+            Picker("Language of the questions", selection: $state.askLanguage) {
+                Text("Same as I speak").tag(AppState.AskLanguage.auto)
+                Text("English").tag(AppState.AskLanguage.en)
+                Text("हिन्दी").tag(AppState.AskLanguage.hi)
+            }
             // With asking off, Mino already does both: shown on, not to be changed.
             Toggle(isOn: state.confirmRisky ? $state.autoReturn : .constant(true)) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Press Enter by itself")
-                    Text("In searches, addresses and forms. It still asks in chats, in Terminal and in password or payment fields.")
+                    Text("In searches, addresses and forms. It also closes a browser tab when you tell it to. It still asks in chats, in Terminal and in password or payment fields.")
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
@@ -177,8 +197,8 @@ struct SettingsView: View {
             .disabled(!state.confirmRisky || !state.autoReturn)
             Stepper(value: $state.countdown, in: AppState.countdowns, step: 5) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack { Text("Countdown"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
-                    Text("How long a question waits. If you don't choose Now, Mino does not do it.").font(T.callout).foregroundStyle(P.ink2)
+                    HStack { Text("Time to answer"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
+                    Text("No answer means no: Mino does not do it.").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
         }
@@ -304,9 +324,10 @@ struct SettingsView: View {
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
-            Section(header: FormHeader("What the model sees")) {
-                Toggle("Let the model see Mino", isOn: $state.letModelSeeMino)
-                Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
+            Section(header: FormHeader("Screenshots and recordings")) {
+                Toggle("Show Mino in my screenshots and recordings", isOn: $state.showInRecordings)
+                Text("Off: the buddy and its cards are hidden from screen capture. The model never sees them either way, so they cannot cover what Mino clicks.")
+                    .font(T.callout).foregroundStyle(P.ink2)
             }
             memorySection
             appNotesSection
@@ -401,7 +422,7 @@ struct SettingsView: View {
                     }
                 }
                 LabeledContent("Format") { Text("24 kHz mono, 40 ms chunks").font(T.mono).foregroundStyle(P.ink2) }
-                Text("The microphone opens while you hold the talk keys, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default.")
+                Text("The microphone opens while you hold the talk keys and for your answer when Mino asks something, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             Section(header: FormHeader("Speech to text")) {
@@ -423,7 +444,7 @@ struct SettingsView: View {
                 })) {
                     ForEach(BrainLaunch.Voice.languages, id: \.code) { Text($0.name).tag($0.code) }
                 }
-                Text("The language you speak. It goes to speech to text and tells the model how to read your request. Applies to the brain Mino starts.")
+                Text("The language you speak most. It goes to speech to text and tells the model how to read your request. For Hinglish, pick Hindi / Hinglish. Applies to the brain Mino starts.")
                     .font(T.callout).foregroundStyle(P.ink2)
                 Toggle(isOn: $state.earlySpeech) {
                     VStack(alignment: .leading, spacing: 2) {

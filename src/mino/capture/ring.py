@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections import deque
+from collections.abc import Callable
 
 from ..types import Frame
 
@@ -111,8 +112,18 @@ class FrameRing:
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
 
-    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
+    async def wait_change_after(
+        self,
+        t: float,
+        timeout: float,
+        client_t: float | None = None,
+        real: Callable[[Frame], bool] | None = None,
+    ) -> Frame | None:
         """First frame marked changed that shows the screen after an action.
+
+        `changed` only says the picture is not the last one byte for byte, and
+        a blinking caret is enough for that. `real`, when given, decides
+        whether what changed counts (effect.py).
 
         `t` is session time (for a client, when its acknowledgement arrived).
         With `client_t`, when the client posted the input on its own clock, a
@@ -138,11 +149,11 @@ class FrameRing:
             if not (f.changed and shows_after(f, t, client_t)):
                 return False
             if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
-                return True
+                return real is None or real(f)
             now = loop.time()
             end = seen.setdefault(id(f), now) + META_GRACE_S
             if now >= end:
-                return True
+                return real is None or real(f)
             # wait_for wakes on a push only: wake it again when the grace ends,
             # or a client that sends no metadata waits out the whole timeout.
             if id(f) not in timers:

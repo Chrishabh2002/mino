@@ -277,21 +277,19 @@ import Testing
 @Suite struct CaptureOwnWindowTests {
     let draw: [UInt32] = [41, 42], other: UInt32 = 7, popover: UInt32 = 50
 
-    @Test func drawingsAreInTheFramesByDefault() {
-        let f = OwnWindowFilter.choose(includeOwn: false, drawVisible: true, drawWindows: draw)
-        #expect(f == .excludeApp(except: draw))
+    @Test func onlyTheDrawingsAreEverInTheFrames() {
+        let f = OwnWindowFilter(drawVisible: true, drawWindows: draw)
+        #expect(f.except == draw)
         #expect(f.shows(41, isOurs: true) && f.shows(42, isOurs: true))
-        #expect(!f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))  // the rest of Mino stays out
+        // The companion, its cards, the popover and the light at the edges:
+        // they cover what the model aims at, and they are always moving.
+        #expect(!f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))
     }
 
     @Test func hidingThemKeepsThemOutOfEveryFrame() {
-        for includeOwn in [false, true] {
-            let f = OwnWindowFilter.choose(includeOwn: includeOwn, drawVisible: false, drawWindows: draw)
-            #expect(!f.shows(41, isOurs: true) && !f.shows(42, isOurs: true), "includeOwn \(includeOwn)")
-            #expect(f.shows(other, isOurs: false))
-            #expect(f.shows(popover, isOurs: true) == includeOwn)
-        }
-        #expect(OwnWindowFilter.choose(includeOwn: true, drawVisible: true, drawWindows: draw) == .excludeWindows([]))
+        let f = OwnWindowFilter(drawVisible: false, drawWindows: draw)
+        #expect(f.except.isEmpty)
+        #expect(!f.shows(41, isOurs: true) && !f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))
     }
 }
 

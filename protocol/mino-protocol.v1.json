@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "ax.elements.screen", "open.front", "live", "voice.out", "draw", "draw.visible", "routines"],
+  "x-capabilities": ["ax.query", "ax.elements", "ax.elements.screen", "open.front", "live", "voice.out", "draw", "draw.visible", "routines", "ask.question"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "covered_element", "dock_item", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -71,11 +71,11 @@
       "additionalProperties": false,
       "properties": {
         "type": {"enum": [
-          "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
+          "session.create", "input.text.append", "input.audio.start", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
-          "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
+          "computer.safety.finished", "confirm.request", "confirm.heard", "ink.draw", "say", "task.updated", "clock.report", "error",
           "live.state", "live.transcript", "live.activity", "ax.query"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -86,7 +86,8 @@
       "allOf": [
         {"if": {"properties": {"type": {"const": "session.create"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/SessionCreate"}}}},
         {"if": {"properties": {"type": {"const": "input.text.append"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputTextAppend"}}}},
-        {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/Empty"}}}},
+        {"if": {"properties": {"type": {"const": "input.audio.start"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputAudioStart"}}}},
+        {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputAudioEnd"}}}},
         {"if": {"properties": {"type": {"const": "computer.command.results"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/CommandResults"}}}},
         {"if": {"properties": {"type": {"const": "computer.input.nack"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputNack"}}}},
         {"if": {"properties": {"type": {"enum": ["task.activate", "task.dismiss", "task.finish"]}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TaskAction"}}}},
@@ -106,6 +107,7 @@
         {"if": {"properties": {"type": {"const": "computer.commands"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Commands"}}}},
         {"if": {"properties": {"type": {"enum": ["computer.safety.started", "computer.safety.finished"]}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SafetyEvent"}}}},
         {"if": {"properties": {"type": {"const": "confirm.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/ConfirmRequest"}}}},
+        {"if": {"properties": {"type": {"const": "confirm.heard"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/ConfirmHeard"}}}},
         {"if": {"properties": {"type": {"const": "ink.draw"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/InkDraw"}}}},
         {"if": {"properties": {"type": {"const": "say"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Say"}}}},
         {"if": {"properties": {"type": {"const": "task.updated"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/TaskUpdated"}}}},
@@ -122,9 +124,26 @@
       "required": ["type", "id", "session", "ts", "data"]
     },
     "Empty": {
-      "x-events": ["input.audio.end", "live.stop"], "x-direction": "client-to-brain",
+      "x-events": ["live.stop"], "x-direction": "client-to-brain",
       "type": "object", "additionalProperties": false, "properties": {},
       "examples": [{}]
+    },
+    "InputAudioStart": {
+      "x-events": ["input.audio.start"], "x-direction": "client-to-brain",
+      "description": "The audio from here to input.audio.end answers this confirmation. Needed only while Live is on, where audio otherwise goes to the Live model.",
+      "type": "object", "required": ["confirm_id"], "additionalProperties": false,
+      "properties": {"confirm_id": {"type": "string", "minLength": 1, "maxLength": 128}},
+      "examples": [{"confirm_id": "0004"}]
+    },
+    "InputAudioEnd": {
+      "x-events": ["input.audio.end"], "x-direction": "client-to-brain",
+      "description": "End of a push to talk recording, or of an answer to a question asked out loud.",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "pointer": {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
+        "confirm_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "The recording answers this confirmation: the brain sends confirm.heard and never starts a task from it."}
+      },
+      "examples": [{}, {"pointer": {"x": 412, "y": 300}}, {"confirm_id": "0004"}]
     },
     "Rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
     "Size": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
@@ -149,6 +168,7 @@
         "confirmations": {"type": "boolean"},
         "auto_return": {"type": "boolean"},
         "auto_send": {"type": "boolean"},
+        "ask_language": {"enum": ["auto", "en", "hi"], "description": "The language of confirm.request questions (capability ask.question). auto, the default: the language of the request."},
         "platform": {"enum": ["macos", "windows", "linux"], "description": "The keyboard the planner writes for: ctrl shortcuts on windows and linux, cmd on macos. Absent: the brain assumes its own OS."},
         "app_notes": {"type": "boolean"},
         "owner_nonce": {"type": "string", "pattern": "^[A-Za-z0-9]{32,128}$", "description": "Fresh per session, from the app that started the brain only."},
@@ -177,9 +197,10 @@
         "text": {"type": "string"},
         "routine_only": {"type": "boolean", "description": "Explicit Run button. Reject if the named routine is absent. Never treat the name as a new planner prompt."},
         "replay": {"type": "boolean", "description": "true: a History replay. The title may be model text, so the task starts with origin model and is never remembered. Absent or false: typed by the user."},
-        "spoken": {"type": "boolean", "description": "true: the app transcribed a push to talk on device after the brain answered error speech_fallback. Handled like the brain's own transcript: noise tags dropped, a stop word stops, the pointer from input.audio.end is kept. Never with replay or routine_only."}
+        "spoken": {"type": "boolean", "description": "true: the app transcribed a push to talk on device after the brain answered error speech_fallback. Handled like the brain's own transcript: noise tags dropped, a stop word stops, the pointer from input.audio.end is kept. Never with replay or routine_only."},
+        "confirm_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Only with spoken: the transcript answers this confirmation (see input.audio.end)."}
       },
-      "examples": [{"text": "show me a dry run"}, {"text": "show me a dry run", "replay": true}, {"text": "run weekly report", "routine_only": true}, {"text": "open safari", "spoken": true}]
+      "examples": [{"text": "show me a dry run"}, {"text": "show me a dry run", "replay": true}, {"text": "run weekly report", "routine_only": true}, {"text": "open safari", "spoken": true}, {"text": "haan", "spoken": true, "confirm_id": "0004"}]
     },
     "RoutineStep": {
       "description": "Resolve a role and label in the live table. A type step uses a one-based word in the original request, never an arbitrary command or a field value. A plan step hands off to the normal planner.",
@@ -265,9 +286,10 @@
       "properties": {
         "scope": {"enum": ["user-input", "escape", "permission"]},
         "cmd_ids": {"type": "array", "items": {"type": "string"}},
-        "released": {"type": "array", "items": {"type": "string"}}
+        "released": {"type": "array", "items": {"type": "string"}},
+        "cause": {"enum": ["pointer", "click", "scroll", "key"], "description": "Scope \"user-input\": the kind of input that stopped the task, never which key or where. The brain keeps it with the task, so a stopped task says why."}
       },
-      "examples": [{"scope": "escape", "cmd_ids": ["0003"], "released": []}]
+      "examples": [{"scope": "escape", "cmd_ids": ["0003"], "released": []}, {"scope": "user-input", "cmd_ids": [], "released": [], "cause": "pointer"}]
     },
     "TaskAction": {
       "x-events": ["task.activate", "task.dismiss", "task.finish"], "x-direction": "client-to-brain",
@@ -312,9 +334,10 @@
         "changed_rect": {"type": "array", "items": {"type": "integer"}, "maxItems": 4},
         "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
         "windows": {"type": "integer", "minimum": 0},
+        "cursor": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "Where the mouse pointer is, [x, y] in the frame's pixels. Left out when it is outside the frame, or over something the frame does not show. The pointer itself is not in the picture: drawn in, it covers what it points at and every move looks like a change."},
         "captured": {"type": "number", "description": "When the frame's pixels were captured, on the same client clock as the frame's ts and a command result's at (never later than ts). The brain counts a frame captured after an input's at as showing that input, even when it arrives before the acknowledgement, and never one captured before. Without it the brain counts frames that arrive after the acknowledgement."}
       },
-      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483}]
+      "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "cursor": [640, 412], "captured": 12.483}]
     },
     "LiveStart": {
       "x-events": ["live.start"], "x-direction": "client-to-brain", "x-swift": "LiveStart",
@@ -368,6 +391,7 @@
         "frame": {"$ref": "#/$defs/Size"},
         "elements": {"type": "array", "maxItems": 150, "items": {"$ref": "#/$defs/AXElement"}},
         "truncated": {"type": "boolean"},
+        "no_password": {"type": "boolean", "description": "true: the client read every control of the app for this frame and none of them takes a password (password fields are never listed). Absent when one does, or when the client could not read them all. It goes with unchanged tables too."},
         "unchanged": {"type": "boolean"}
       },
       "examples": [{"table": "t1", "frame_seq": 17, "frame": [1280, 800], "elements": [{"n": 1, "role": "button", "title": "Search", "x": 700, "y": 130, "w": 68, "h": 28}]}]
@@ -384,6 +408,7 @@
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "screen_elements": {"type": "boolean", "description": "The brain takes ax.elements of the app in front while the whole screen is shared (capability ax.elements.screen)."},
+        "frame_max_edge": {"type": "integer", "minimum": 1280, "maximum": 4096, "description": "The long edge, in pixels, the client's frames may have for this planner. Absent: 1280. A client may send smaller frames."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"mino owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
@@ -456,9 +481,32 @@
         "confirm_id": {"type": "string"},
         "cmd_id": {"type": ["string", "null"]},
         "summary": {"type": "string"},
-        "countdown_s": {"type": "number"}
+        "countdown_s": {"type": "number"},
+        "question": {
+          "description": "The step in plain words, for a client that shows or asks it (capability ask.question). summary stays the exact line.",
+          "type": "object", "required": ["lang", "text", "say"], "additionalProperties": false,
+          "properties": {
+            "lang": {"enum": ["en", "hi"]},
+            "text": {"type": "string", "description": "To show. Hindi is in Latin letters."},
+            "say": {"type": "string", "description": "To speak. Hindi is in Devanagari, for a Hindi voice."}
+          }
+        }
       },
-      "examples": [{"confirm_id": "0004", "cmd_id": "0004", "summary": "press return (send)", "countdown_s": 60}]
+      "examples": [
+        {"confirm_id": "0004", "cmd_id": "0004", "summary": "press return (send)", "countdown_s": 60},
+        {"confirm_id": "0005", "cmd_id": "0005", "summary": "press cmd+w", "countdown_s": 60, "question": {"lang": "hi", "text": "Kya main yeh tab band kar doon?", "say": "क्या मैं यह टैब बंद कर दूँ?"}}
+      ]
+    },
+    "ConfirmHeard": {
+      "x-events": ["confirm.heard"], "x-direction": "brain-to-client", "x-swift": "ConfirmHeard",
+      "description": "What the user said or typed while a confirmation with a question was open. The client answers with confirm.reply; unclear leaves the question open.",
+      "type": "object", "required": ["confirm_id", "text", "answer"], "additionalProperties": false,
+      "properties": {
+        "confirm_id": {"type": "string"},
+        "text": {"type": "string"},
+        "answer": {"enum": ["yes", "no", "unclear"]}
+      },
+      "examples": [{"confirm_id": "0004", "text": "haan, kar do", "answer": "yes"}]
     },
     "InkDraw": {
       "x-events": ["ink.draw"], "x-direction": "brain-to-client", "x-swift": "InkDraw",

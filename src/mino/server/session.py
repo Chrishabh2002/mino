@@ -1,6 +1,7 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import base64
 import json
 import math
 import struct
@@ -15,7 +16,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import draw, instant, warm
+from .. import ask, draw, instant, warm
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -23,16 +24,20 @@ from ..audio.early import EarlyTranscriber, early_enabled, max_early_runs
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
+from ..brain.judge import judge_for
 from ..brain.loop import REFUSED_STUCK
-from ..brain.prompt import BACKGROUND_FRONT_HINT, BACKGROUND_HINT
-from ..commands import PIXELS
+from ..brain.prompt import BACKGROUND_FRONT_HINT, BACKGROUND_HINT, DROP_DOWN_HINT
+from ..commands import NORM1000, PIXELS, coordinate_space
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
+from ..capture.gate import fit_jpeg, fit_size
+from ..capture.pointer import point_in
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
+from ..providers.gemini import DETAIL_EDGE, takes_fine_detail
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
@@ -41,10 +46,32 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
-from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, reported_focus, scripted
+from ..live.pick import picker_for
 from . import routines
 
 HEADER = struct.Struct(">BdI")
+# The longest edge of a screenshot every vendor takes as it is. Above it some
+# shrink the picture before their model sees it.
+PIXEL_EDGE = 1280
+
+
+def planner_frame_edge(cfg) -> int | None:
+    """The long edge the client's frames may have for this planner, or None
+    for the usual 1280: larger only for a model that takes the detail and
+    points on a grid (its coordinates do not depend on the picture's size).
+    The pointer lane reads pixels off the same frames."""
+    vendor, model = split_spec(cfg.provider)
+    if (
+        vendor not in ("gemini", "google")
+        or not takes_fine_detail(model)
+        or cfg.pointer
+        or cfg.coordinate_space == PIXELS
+    ):
+        return None
+    return DETAIL_EDGE
+
+
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
@@ -165,6 +192,24 @@ def _point(value):
     if type(x) not in (int, float) or type(y) not in (int, float) or not (math.isfinite(x) and math.isfinite(y)):
         return None
     return {"x": float(x), "y": float(y)}
+
+
+# What the user did (computer.input.nack `cause`), for a stopped task's reason.
+TAKEOVERS = {
+    "pointer": "you moved the mouse",
+    "click": "you clicked",
+    "scroll": "you scrolled",
+    "key": "you pressed a key",
+}
+
+
+def stop_reason(nack: dict) -> str:
+    if nack.get("scope") == "escape":
+        return "you pressed Esc or Stop"
+    if nack.get("scope") == "permission":
+        return "a macOS permission was turned off"
+    cause = nack.get("cause")
+    return TAKEOVERS.get(cause if isinstance(cause, str) else "", "you used the mouse or keyboard")
 
 
 def log(line: str) -> None:
@@ -322,6 +367,7 @@ class Session:
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
+        self.live_brain = None  # the brain of the last Live `act` line, until live_effect reads it
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
         self.screen_elements = False  # whole-screen sessions: the front app's element tables (create)
@@ -336,6 +382,14 @@ class Session:
         # started the brain asks for them.
         self.auto_return = False
         self.auto_send = False
+        # The confirmation an app with `ask.question` is asking out loud now:
+        # (confirm_id, ask.Question), or None (dispatch.WireGate.ask).
+        self.asking = None
+        # The confirmation the recording now coming in answers
+        # (input.audio.start): it is transcribed for that question alone, and
+        # a running Live model never hears it.
+        self.answering = None
+        self.ask_language = "auto"  # "auto" follows the request's language
         # True when this session presented the owner token of the app that
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
@@ -420,12 +474,14 @@ class Session:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
 
-    async def label(self, value):
+    async def label(self, value, detail=None):
+        """`detail`: the words on the companion while it is "Working"."""
         if value in ("Paused", "Listening"):
             self.held.clear()
-        if value != self.status:
+        if value != self.status or detail:
             self.status = value
-            await self.emit("computer.label.updated", label=value)
+            extra = {"detail": detail} if detail else {}
+            await self.emit("computer.label.updated", label=value, **extra)
 
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
@@ -494,6 +550,10 @@ class Session:
         for key in ("auto_return", "auto_send"):
             # The same rule: only the owner may loosen what asks.
             setattr(self, key, data.get(key) is True and self.owner)
+        spoken = data.get("ask_language")
+        if spoken is not None and spoken not in ask.LANGUAGES:
+            raise ValueError("invalid ask_language")
+        self.ask_language = spoken or "auto"
         platform = data.get("platform")
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
@@ -524,6 +584,7 @@ class Session:
             voice_local=voice_stays_local(self.cfg),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"screen_elements": True} if self.screen_elements else {}),
+            **({"frame_max_edge": edge} if (edge := planner_frame_edge(self.cfg)) and not self.local else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -548,7 +609,7 @@ class Session:
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
-        if kind == 2 and self.live is not None:
+        if kind == 2 and self.live is not None and self.answering is None:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
             self.live.feed_audio(payload)
@@ -653,6 +714,8 @@ class Session:
             pass  # no event loop (unit tests)
 
     def feed_early(self, payload):
+        if self.asking is not None:
+            return  # an answer arrives whole, and may be in another language (transcribe)
         if self.early is None:
             try:
                 if not early_enabled(self.cfg):
@@ -670,8 +733,16 @@ class Session:
         downloaded on this computer is tried next. If that fails too, the
         error tells the app (`speech_fallback`), which can use Apple's
         on-device speech. Nothing is sent anywhere on the fallback path."""
+        cfg = self.cfg
+        if self.asking is not None and self.cfg.stt_language:
+            # Asked in Hindi, answered in Hindi. Asked in English, the answer
+            # may still be "haan": a service that can tell decides by itself.
+            if self.asking[1].lang == "hi":
+                cfg = replace(cfg, stt_language="hi")
+            elif split_spec(cfg.stt)[0] == "gemini":
+                cfg = replace(cfg, stt_language="")
         try:
-            return await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+            return await make_stt(cfg.stt, cfg).transcribe(pcm, 24000)
         except AudioTooLong:
             raise
         except Exception as exc:
@@ -682,17 +753,44 @@ class Session:
                 f"push to talk: {self.cfg.stt} could not transcribe ({type(exc).__name__}); using {spec} on this computer"
             )
             try:
-                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
+                return await make_stt(spec, cfg).transcribe(pcm, 24000)
             except Exception:
                 raise exc from None
 
-    async def heard(self, text: str) -> None:
+    async def heard(self, text: str, confirm: str | None = None) -> None:
         """A transcript the app made on device after this brain could not
         transcribe the recording: the same path as this brain's own (noise
         tags dropped, a stop word stops, anything else is the user's task)."""
-        await self.listen(b"", transcript=text)
+        await self.listen(b"", transcript=text, confirm=confirm)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None):
+    async def answered(self, text: str, confirm: str | None = None) -> bool:
+        """True when `text` was for the confirmation being asked out loud, and
+        so is not a request. `confirm`: the confirmation the app recorded it
+        for; such a recording never starts a task, whatever it says. Without
+        it (push to talk, typed text) only a plain yes or no counts.
+
+        The app answers (`confirm.reply`), not this: it shows the question
+        and logs who approved what."""
+        asking = self.asking
+        if asking is None or (confirm is not None and asking[0] != confirm):
+            return confirm is not None  # answered another way meanwhile
+        key, question = asking
+        said = ask.answer(text, question.verbs)
+        if not said and confirm is None:
+            return False
+        unclear = "words, but neither yes nor no" if text.strip() else "nothing"
+        log(f"confirmation {key[:8]}: heard {said or unclear}")
+        await self.emit(
+            "confirm.heard",
+            confirm_id=key,
+            text=text[:200],
+            answer="no" if said == "stop" else said or "unclear",
+        )
+        if said == "stop":
+            await self.stop(why="you said stop")
+        return True
+
+    async def listen(self, pcm, early=None, transcript: str | None = None, confirm: str | None = None):
         try:
             failure = None
             text = transcript
@@ -708,6 +806,8 @@ class Session:
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
+            if (text or confirm is not None) and await self.answered(text, confirm):
+                return
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
@@ -716,7 +816,7 @@ class Session:
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
-                await self.stop()
+                await self.stop(why="you said stop")
                 return
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
@@ -761,6 +861,14 @@ class Session:
                 fallback=failure is None,  # only when transcription itself failed
             )
 
+    @staticmethod
+    def answer_for(d) -> str | None:
+        """The confirmation a recording answers (`confirm_id`), if any."""
+        confirm = d.get("confirm_id")
+        if confirm is not None and not (isinstance(confirm, str) and 0 < len(confirm) <= 128):
+            raise ValueError("invalid confirm_id")
+        return confirm
+
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
         """A push-to-talk failure: `short` is the whole line the app's overlay
         shows (at most OVERLAY_CHARS), `detail` the reason, kept for brain.log.
@@ -790,6 +898,9 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        # The pointer is not in the picture: its place is.
+                        if at := point_in(d.get("cursor"), f.width, f.height):
+                            f.meta["cursor"] = at
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -809,7 +920,16 @@ class Session:
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
+            case "input.audio.start":
+                confirm = self.answer_for(d)
+                if confirm is None:
+                    raise ValueError("invalid confirm_id")
+                self.drop_audio()
+                self.audio_overflow = False
+                self.answering = confirm
             case "input.audio.end":
+                self.answering = None
+                confirm = self.answer_for(d)
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()
@@ -833,7 +953,7 @@ class Session:
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early, confirm=confirm))
                 self.audio.clear()
             case "input.text.append":
                 replay = d.get("replay", False)
@@ -847,11 +967,16 @@ class Session:
                     required and (replay or spoken or not routines.match(self.routines, d["text"], exact=True))
                 ):
                     raise ValueError("unknown routine")
+                confirm = self.answer_for(d)
+                if confirm is not None and not spoken:
+                    raise ValueError("invalid confirm_id")
                 if spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
-                    await self.heard(d["text"])
+                    await self.heard(d["text"], confirm)
+                elif not replay and not required and await self.answered(d["text"]):
+                    pass  # "haan" typed while Mino asks
                 else:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
@@ -875,7 +1000,7 @@ class Session:
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
-                        await self.stop()
+                        await self.stop(why="Drive is off: Mino has no consent to use the mouse and keyboard")
                         self.mode = "dry-run"
             case "computer.command.results":
                 for r in d["results"]:
@@ -888,7 +1013,7 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
+                await self.stop(why=stop_reason(d))
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -928,7 +1053,9 @@ class Session:
                 if not self.tasks.get(key):
                     raise ValueError("unknown task")
                 if self.current == key or (event["type"] == "task.activate" and self.job and not self.job.done()):
-                    await self.stop()
+                    await self.stop(
+                        why="another task was started" if event["type"] == "task.activate" else "you closed it"
+                    )
                 if event["type"] == "task.activate":
                     # Re-activation keeps the task's origin: a model-added task stays "model".
                     await self.start(self.tasks.get(key).title, key=key, user=key in self.user_tasks)
@@ -1040,6 +1167,14 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
+    def observed_as(self):
+        """The size of the picture an agent's pixels are read from, when the
+        frame is sharper than what `observe` hands out; else None."""
+        f = self.ring.newest()
+        if f is None or max(f.width, f.height) <= PIXEL_EDGE:
+            return None
+        return fit_size(f.width, f.height, PIXEL_EDGE)
+
     def brain(self, provider=None, decider=None, planning=False, model=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
@@ -1054,8 +1189,18 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        planner = model or get_provider(provider or cfg.provider, cfg)
+        space = cfg.coordinate_space
+        newest = self.ring.newest()
+        if newest is not None and max(newest.width, newest.height) > PIXEL_EDGE:
+            # Sharper frames than a model that writes pixels can take (another
+            # provider than the one they were asked for): its vendor shrinks
+            # them, and its pixels are then not the frame's. A grid holds at
+            # any size.
+            if coordinate_space(planner, space) == PIXELS and model is None:
+                space = NORM1000
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=planner,
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1069,6 +1214,7 @@ class Session:
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
+            judge=judge_for(planner) if planning else None,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),
@@ -1076,7 +1222,7 @@ class Session:
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
-                coordinate_space=cfg.coordinate_space,
+                coordinate_space=space,
                 language=cfg.stt_language,
                 guide=guide,
                 platform=self.platform,
@@ -1091,6 +1237,10 @@ class Session:
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_FRONT_HINT if self.opens_in_front else BACKGROUND_HINT)
+        if planning and not self.local and self.mode == "drive" and resolve_platform(self.platform) == "macos":
+            b.hints.append(DROP_DOWN_HINT)
+        if planning:
+            b.on_step = log  # brain.log: what was done and what the screen did, no content
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1323,7 +1473,13 @@ class Session:
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
-                self.tasks.note(result.summary or result.status, t.id)
+                log(
+                    f"task {t.id} {result.status} after {result.turns} turns{', not confirmed' if result.unseen else ''}"
+                )
+                note = result.summary or result.status
+                if result.unseen:
+                    note = f"{note} (the screen cannot show this, so it is not confirmed)"
+                self.tasks.note(note, t.id)
                 if result.status == "asked":
                     self.asked.add(t.id)
                 if getattr(b, "recording", None) is not None:
@@ -1421,6 +1577,7 @@ class Session:
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Mino needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                b.gate.said_return = lines == ["press return"] and t.id in self.user_tasks
                 await self.publish_tasks()
                 await b.raw(lines)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
@@ -1558,10 +1715,17 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
+                judge, picker = self.live_eyes()
                 resolver = Resolver(
-                    ax, grounder, self.ring.newest, chooser=decider, elements=self.element_store, ring=self.ring
+                    ax,
+                    grounder,
+                    self.live_frame,
+                    chooser=decider,
+                    elements=self.element_store,
+                    ring=self.ring,
+                    picker=picker,
                 )
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                agent = LiveAgent(self, backend, resolver, decider, judge=judge, speak=speak)
                 await agent.start()
                 break
             except Exception as exc:
@@ -1587,6 +1751,54 @@ class Session:
         # Listening tells clients to drop pending commands and release held input.
         if not self.turn_busy():
             await self.label("Listening")
+
+    def live_eyes(self):
+        """Who looks at the screen for Live, as (judge, picker): the planner's
+        model, which gets it for every task anyway. One finds what the user
+        means, the other checks what came of it. (None, None) when it cannot
+        be set up."""
+        try:
+            cfg = self.cfg
+            return judge_for(get_provider(cfg.provider, cfg)), picker_for(get_provider(cfg.provider, cfg))
+        except Exception as exc:
+            log(f"Live: no second look at the screen ({error_text(exc, limit=200)})")
+            return None, None
+
+    def live_frame(self):
+        """The newest frame, to aim on; None while the app holds its frames."""
+        f = self.ring.newest()
+        return None if f is None or self.frame_hold(f) is not None else f
+
+    async def live_settle(self):
+        """Between two Live lines: wait (bounded) until the screen shows the
+        last one and stands still, so the next target is looked up on the page
+        it opened and not on the one before."""
+        b = self.live_brain
+        if b is not None and not b.cfg.dry_run and not b.cfg.guide:
+            await b.wait_settled()
+
+    async def live_effect(self) -> dict:
+        """What the screen did after the last Live line: how much of it
+        changed and whether that was where it clicked, and which app is in
+        front. Empty when nothing was sent."""
+        b, self.live_brain = self.live_brain, None
+        if b is None or b.cfg.dry_run or b.cfg.guide:
+            return {}
+        moved = await b.wait_settled()
+        if moved is None:
+            return {}
+        did = b.what_changed()
+        if did is None:
+            seen = {"screen": "changed" if moved else "nothing changed"}
+        elif did.nothing:
+            seen = {"screen": "something showed for a moment, now it is as before" if moved else "nothing changed"}
+        else:
+            seen = {"screen": did.words()}
+        if front := b.frontmost_app():
+            seen["front_app"] = front
+        if why := b._app_check():
+            seen["warning"] = why
+        return seen
 
     async def live_stop(self, notify=True, *, disconnected=False):
         agent, self.live = self.live, None
@@ -1630,7 +1842,7 @@ class Session:
         further model call happens in this session."""
         self.last_error = f"frame guard tripped: {self.frame_guard.tripped}"
         await self.live_stop()
-        await self.stop(False)
+        await self.stop(False, why=self.last_error)
 
     @contextmanager
     def live_turn(self):
@@ -1655,8 +1867,26 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
-    async def live_act(self, lines):
+    async def live_table(self, timeout=1.5):
+        """The controls of the app in front, read for the newest frame; None
+        when the client lists none or is not quick enough. With the whole
+        screen shared an older list could be another app's."""
+        store, f = self.element_store, self.live_frame()
+        return None if store is None or f is None else await store.wait_for(f.seq, f.width, f.height, timeout)
+
+    def live_newest_table(self):
+        """The newest list there is, without waiting: enough to act by, as the
+        client reads the control again and refuses one that changed."""
+        store, f = self.element_store, self.live_frame()
+        return None if store is None or f is None else store.for_frame(f.width, f.height)
+
+    def live_focus(self):
+        """Where the keyboard is, as the client last said; None: not known."""
+        return reported_focus(self)
+
+    async def live_act(self, lines, table=None):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
+        `table`: the list that `press #N` and `type #N` take their N from.
 
         Takes the one acting turn before the first await. Otherwise a typed
         task, an instant command, or `task` delegate can start while this
@@ -1674,7 +1904,8 @@ class Session:
                 return [self.held_message()]
             await self.fresh()
             try:
-                return await self.brain().raw(lines)
+                self.live_brain = self.brain()
+                return await self.live_brain.raw(lines, table=table)
             finally:
                 await self.label("Listening")
 
@@ -1719,7 +1950,9 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, why=None):
+        """Stop the running task. `why`, in plain words, stays with it: a task
+        that just ends as "stopped" leaves the user guessing (and us)."""
         self.stopping = True
         try:
             cancelled = []
@@ -1746,6 +1979,9 @@ class Session:
                 waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
             await asyncio.gather(*waits)
             if self.current:
+                if why:
+                    self.tasks.note(f"stopped: {why}", self.current)
+                    log(f"task {self.current} stopped: {why}")
                 self.stopped.add(self.current)
                 self.tasks.done(self.current)
                 self.current = None
@@ -1804,8 +2040,11 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
+                # The agent's own model reads pixels off this picture: never
+                # one its vendor would shrink first. `act` scales them back.
+                jpeg, _, _ = fit_jpeg(f.jpeg, f.width, f.height, PIXEL_EDGE)
                 return dict(
-                    jpeg=f.b64(),
+                    jpeg=base64.b64encode(jpeg).decode("ascii"),
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
@@ -1827,7 +2066,7 @@ class Session:
                 self.mode = args["mode"]
                 return dict(mode=self.mode)
             case "stop":
-                await self.stop()
+                await self.stop(why="stopped from outside the app")
                 return dict(stopped=True)
             case "run_task":
                 args.pop("user", None)
@@ -1848,7 +2087,7 @@ class Session:
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    return await self.brain().raw(args["lines"], shown=self.observed_as())
 
                 self.job = asyncio.create_task(act())
                 try:

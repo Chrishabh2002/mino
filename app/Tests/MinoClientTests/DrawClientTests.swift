@@ -176,12 +176,21 @@ import Testing
 
     @Test func capabilitiesSayWhatTheClientDraws() {
         var cfg = SessionConfig()
+        cfg.mode = .guide
         #expect(ClientSession(config: cfg).capabilities.contains("draw") == false)  // no overlay (mino-client)
         let withOverlay = ClientSession(config: cfg, overlay: OverlayController()).capabilities
         #expect(withOverlay.contains("draw") && withOverlay.contains("draw.visible"))
         cfg.drawingsVisible = false
         #expect(!ClientSession(config: cfg, overlay: OverlayController()).capabilities.contains("draw.visible"))
         cfg.drawingsVisible = true
+        // Where Mino acts, a ring around a button covers it and looks like
+        // something the click changed: those frames hold no drawing.
+        for mode in [InputMode.background, .drive, .dryRun] {
+            cfg.mode = mode
+            let can = ClientSession(config: cfg, overlay: OverlayController()).capabilities
+            #expect(can.contains("draw") && !can.contains("draw.visible"), "\(mode)")
+        }
+        cfg.mode = .guide
         cfg.captureMode = .app
         cfg.targetApp = "FixtureApp"
         // Private mode frames never hold the drawing layer.
@@ -192,9 +201,15 @@ import Testing
         let c = DrawOverlayController()
         c.setVisibleToModel(false)
         #expect(OwnWindows.drawLayer().visible == false)
-        let f = OwnWindowFilter.choose(includeOwn: false, drawVisible: OwnWindows.drawLayer().visible, drawWindows: [77])
+        let f = OwnWindowFilter(drawVisible: OwnWindows.drawLayer().visible, drawWindows: [77])
         #expect(!f.shows(77, isOurs: true))  // frames sent to the model exclude the drawing layer
         c.setVisibleToModel(true)
+        #expect(OwnWindows.drawLayer().visible)
+        // A session that acts keeps them out of its frames, and leaves the
+        // user's own recordings as they were.
+        c.inFrames = false
+        #expect(!OwnWindows.drawLayer().visible && c.visibleToModel)
+        c.inFrames = true
         #expect(OwnWindows.drawLayer().visible)
     }
 

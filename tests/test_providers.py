@@ -381,21 +381,33 @@ def test_gemini_does_not_retry_http_400_in_error_text(mock, gemini_provider, sta
 
 @pytest.mark.parametrize("failure", [ProviderError, asyncio.CancelledError])
 def test_gemini_failed_fallback_keeps_thinking_for_the_next_turn(mock, gemini_provider, failure):
+    # Without thinking; and, where screenshots carry a detail level, without
+    # that, then without both.
+    tries = 4 if getattr(gemini_provider, "detail", False) else 2
+
     def handler(request):
         if len(seen) == 2 and failure is asyncio.CancelledError:
             raise asyncio.CancelledError
-        if len(seen) <= 2:
+        if len(seen) <= tries:
             return httpx.Response(400, json={"error": {"message": "Invalid request"}})
         return gemini_reply("ready")
 
     seen = mock(handler)
     with pytest.raises(failure):
         collect(gemini_provider)
-    assert len(seen) == 2
+    assert len(seen) == (2 if failure is asyncio.CancelledError else tries)
+    tries = 0
 
     assert collect(gemini_provider)
-    assert len(seen) == 3
-    assert seen[2].content == seen[0].content
+    assert seen[-1].content == seen[0].content
+
+
+@pytest.mark.parametrize("failure", ["API key not valid. Please pass a valid API key.", "API_KEY_INVALID"])
+def test_gemini_sends_a_turn_once_when_the_key_is_wrong(mock, gemini_provider, failure):
+    seen = mock(lambda request: httpx.Response(400, json={"error": {"message": failure}}))
+    with pytest.raises(ProviderError):
+        collect(gemini_provider)
+    assert len(seen) == 1
 
 
 def test_gemini_blank_retry_does_not_disable_thinking(mock, gemini_provider):

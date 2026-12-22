@@ -60,7 +60,7 @@ public final class Executor {
     public var targetApp: String?
     public let poster: EventPoster
     public let clock: SessionClock
-    public private(set) var held = HeldState()
+    @Guarded public private(set) var held = HeldState()
     /// Where the last posted pointer event went, and where the held mouse
     /// button went down (global points). A stop lets go there, not over
     /// whatever the pointer was dragged onto.
@@ -69,7 +69,7 @@ public final class Executor {
     /// Our own pid, never targeted.
     let ownPID = ProcessInfo.processInfo.processIdentifier
     /// Where the last pid-targeted command went (keyboard follows the last click).
-    public private(set) var lastPID: pid_t?
+    @Guarded public internal(set) var lastPID: pid_t?
     /// Background mode tries AX before events. Off = always CGEventPostToPid.
     public var preferAX = true
     /// OS events actually posted (not planned), for proofs and tests.
@@ -78,11 +78,15 @@ public final class Executor {
     var lastFocused: AXNode?
     /// Real events go out (not a test's recorder): bring forward what a click
     /// lands on, wait for it, and check where the caret went.
-    public lazy var settles: Bool = poster is CGEventPoster
+    public var settles: Bool
     /// Drive: the app last clicked.
     var clickedPID: pid_t?
     /// How long a clicked field gets to take the caret.
     var caretWait: Double = 0.3
+    /// How long a menu gets to close after something was chosen in it.
+    var menuWait: Double = 0.8
+    /// How long a list of suggestions may take to close after Escape.
+    var listWait: Double = 0.6
     /// Raise the window under a point. Replaceable in tests.
     var raiseWindow: (pid_t, CGPoint) -> Void = Executor.raiseWindow
     /// The text field of an app under a point. Replaceable in tests.
@@ -183,6 +187,40 @@ public final class Executor {
     /// The app whose window a click at a point reaches. Replaceable in tests.
     public lazy var windowOwner: (CGPoint) -> pid_t? = { [ownPID] p in Apps.pidAt(p, excluding: [ownPID]) }
 
+    /// The element sits in an open menu, popover, sheet or dialog itself, so
+    /// the small window over the point is its own.
+    static func inLayer(_ node: AXNode) -> Bool {
+        var at: AXNode? = node
+        for _ in 0..<16 {
+            guard let n = at else { return false }
+            let role = n.role
+            if ElementContext.layer(role: role, subrole: n.subrole) != nil { return true }
+            if role == "AXWindow" || role == "AXApplication" { return false }
+            at = n.parent
+        }
+        return false
+    }
+
+    /// An app has a menu open now (a drop-down, a pop-up button, a context
+    /// menu). Replaceable in tests.
+    public var menuOpen: (pid_t) -> Bool = { Apps.menuOpen(Apps.windowRows(), of: $0) }
+    /// An element's own app shows something else over a point of it: the
+    /// browser's list of suggestions under a field, over the button below.
+    /// Replaceable in tests.
+    var popupOver: (AXNode, pid_t, CGPoint) -> Bool = { node, pid, p in
+        Apps.popupCovers(Apps.windowRows(), of: pid, at: p) { node.node(kAXWindowAttribute)?.frame } && !Executor.inLayer(node)
+    }
+
+    /// The lists of suggestions an app shows over a point (window numbers).
+    /// Replaceable in tests.
+    var listsOver: (pid_t, CGPoint) -> Set<Int> = { pid, p in Apps.lists(Apps.windowRows(), of: pid, at: p) }
+    /// The lists that were on screen in the picture a click was chosen from.
+    /// One that came up since lies over what the click is meant for: a browser
+    /// opens it while a field is typed into, over the button below. nil: not known.
+    @Guarded public var listsSeen: Set<Int>?
+    /// This click already closed one list; it does not try twice.
+    var listClosed = false
+
     /// What a click on the Dock did.
     public enum DockClick: Equatable { case notDock, pressed(app: String?), refused }
     /// Press the Dock icon under a point. Events posted to one process never
@@ -215,6 +253,23 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
+    /// A list of suggestions opened over the point a click was on its way to.
+    struct ListInTheWay: Error {}
+    /// When the last event that does something went out: the button or a key
+    /// going down, the end of a drag. The brain takes a picture from after an
+    /// action's time for its result, so that time must not be the moment the
+    /// pointer set off.
+    var actedAt: Double?
+    /// How long typed text may take to show, and how long a field must stay
+    /// as it is to count as finished, or as having taken none of it.
+    var textWait = 1.5, textQuiet = 0.25, textStart = 0.4
+    /// Reads the one-line field that has the keyboard; nil when something
+    /// else has it. Replaceable in tests.
+    var typedField: () -> (() -> String?) = {
+        guard let pid = Apps.frontmost?.processIdentifier, let node = AXNode.application(pid: pid).focused,
+              Executor.lineRoles.contains(node.role), !node.isSecure else { return { nil } }
+        return { node.value }
+    }
     /// Keys refused before they are posted; `message` is the outcome's error.
     struct RefusedKeys: Error { let message: String }
     static let sessionChordRefused = "bad_command: system chord (lock, log out or Force Quit) is never sent"
@@ -275,7 +330,9 @@ public final class Executor {
         self.mode = mode
         self.targetApp = targetApp
         // Dry-run and Guide never get a poster that can reach the OS.
-        self.poster = poster ?? (mode == .dryRun || mode == .guide ? RecordingPoster() : CGEventPoster())
+        let poster = poster ?? (mode == .dryRun || mode == .guide ? RecordingPoster() : CGEventPoster())
+        self.poster = poster
+        settles = poster is CGEventPoster
         self.clock = clock
     }
 
@@ -310,6 +367,15 @@ public final class Executor {
         if let last = lastPID { return last }
         if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
         return nil
+    }
+
+    /// Keys an earlier `hold` line left down are down in another app than
+    /// `pid`'s. Drive's keys go to the app in front (to the shared app, when
+    /// one is), whatever was used before; Background's to the last app used.
+    func heldElsewhere(than pid: pid_t) -> Bool {
+        guard !held.isEmpty else { return false }
+        guard mode == .drive else { return lastPID != pid }
+        return (targetApp != nil && restrictClicksToTarget ? keyPID : frontmostPID()) != pid
     }
 
     // MARK: - Execute
@@ -436,9 +502,25 @@ public final class Executor {
             if settles, keysTo == nil, planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }), !leaveOwnWindows() {
                 return Self.focusFailed
             }
+            // Looked at when the pointer has arrived, right before the button
+            // goes down: the list often opens on the way there.
+            var listInTheWay: (() -> Bool)?
+            if let owner, let p = cursor, let seen = listsSeen, case .click(_, _, .left, 1) = cmd {
+                listInTheWay = { [unowned self] in !listsOver(owner, p).isSubset(of: seen) }
+            }
+            let choosing = settles && Self.choosesInMenu(cmd) ? frontmostPID().flatMap { menuOpen($0) ? $0 : nil } : nil
             let t = clock.now()
+            actedAt = nil
             do {
-                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
+                try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard, blocked: listInTheWay)
+            } catch is ListInTheWay {
+                guard !listClosed, let owner, let p = cursor, closeList(owner, p) else {
+                    return ExecOutcome(ok: false, error: "stale_target", via: "none",
+                                       observed: ["detail": "a list of suggestions opened over it"], planned: planned, cursor: cursor)
+                }
+                listClosed = true
+                defer { listClosed = false }
+                return execute(cmd, mapping: mapping)
             } catch is Interrupted {
                 return ExecOutcome(ok: false, error: Self.interruptedError, via: "hid-events", postedAt: t, planned: planned, cursor: cursor)
             } catch is TargetLeftFront {
@@ -453,7 +535,9 @@ public final class Executor {
             // Keys posted to the shared app's process are not HID events.
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
-            var out = ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
+            var out = ExecOutcome(ok: true, via: via, postedAt: max(t, actedAt ?? t), planned: planned, cursor: cursor)
+            if let choosing { letMenuClose(choosing) }
+            if settles, keysTo == nil, case .type(let text) = cmd, let busy = awaitText(text, typedField()) { out.postedAt = busy }
             if let owner {
                 out.observed = settleClick(field, owner: owner, frontBefore: frontBefore, focusBefore: focusBefore)
             }
@@ -467,10 +551,14 @@ public final class Executor {
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
     /// (Private Drive: the shared app's pid).
-    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
+    /// `blocked`: checked before the mouse button goes down; true stops the
+    /// batch with `ListInTheWay`, and nothing was clicked.
+    func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil,
+                 blocked: (() -> Bool)? = nil) throws {
         do {
             for e in evs {
                 if interrupted { throw Interrupted() }
+                if e.kind == .mouseDown, let blocked, blocked() { throw ListInTheWay() }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -482,6 +570,7 @@ public final class Executor {
                 if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
                     throw RefusedKeys(message: Self.modifiedTypeRefused)
                 }
+                if [.mouseDown, .keyDown, .unicode, .scroll].contains(e.kind) { actedAt = clock.now() }
                 try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
@@ -494,6 +583,8 @@ public final class Executor {
                     held.button = e.button
                     pressedAt = at ?? lastPoint  // `hold mouse` goes down where the last move left the pointer
                 case .mouseUp:
+                    // A drag does its work where it is let go.
+                    if let at, let from = pressedAt, hypot(at.x - from.x, at.y - from.y) > 3 { actedAt = clock.now() }
                     held.button = nil
                     pressedAt = nil
                 default: break
@@ -1038,7 +1129,7 @@ public final class Executor {
 
     /// The app a Background `open` launched that was not in the running list
     /// yet (bundle path); nil once found, or after a click names another app.
-    public private(set) var launchingPath: String?
+    @Guarded public private(set) var launchingPath: String?
     /// How long a key line waits for that app to appear. Replaceable in tests.
     public var launchWait: TimeInterval = 2.0
 
@@ -1110,7 +1201,7 @@ public final class Executor {
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: node.summary, cursor: center)
         }
-        if !held.isEmpty && lastPID != pid {
+        if heldElsewhere(than: pid) {
             releaseAll()
             return fail("target_changed")
         }
@@ -1154,7 +1245,11 @@ public final class Executor {
                 return out
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
-                                      axInsert: { self.axType(text, app: app, planned: []) },
+                                      axInsert: {
+                                          // As in Drive: a one-line field's old text is replaced.
+                                          if Self.holdsOldText(node) { Self.selectText(node, from: 0, length: node.value?.utf16.count ?? 0) }
+                                          return self.axType(text, app: app, planned: [])
+                                      },
                                       clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
             if out.ok { out.cursor = center }
             return out

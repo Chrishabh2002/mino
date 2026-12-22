@@ -5,6 +5,7 @@ public enum EventType {
     // client -> brain
     public static let sessionCreate = "session.create"
     public static let inputTextAppend = "input.text.append"
+    public static let inputAudioStart = "input.audio.start"
     public static let inputAudioEnd = "input.audio.end"
     public static let commandResults = "computer.command.results"
     public static let inputNack = "computer.input.nack"
@@ -36,6 +37,7 @@ public enum EventType {
     public static let safetyStarted = "computer.safety.started"
     public static let safetyFinished = "computer.safety.finished"
     public static let confirmRequest = "confirm.request"
+    public static let confirmHeard = "confirm.heard"
     public static let inkDraw = "ink.draw"
     public static let say = "say"
     public static let taskUpdated = "task.updated"
@@ -121,13 +123,17 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var auto_return: Bool?
     /// true (with auto_return): messages go out without asking too.
     public var auto_send: Bool?
+    /// The language of `confirm.request` questions: "auto" (the request's), "en" or "hi".
+    public var ask_language: String?
     /// Optional features this client implements: "ax.query", "live", "voice.out",
-    /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
+    /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames),
+    /// "ask.question" (confirmations in plain words, which the user may answer out loud).
     public var capabilities: [String]?
 
     public init(client: String = Mino.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
-                autoReturn: Bool = false, autoSend: Bool = false, capabilities: [String]? = Mino.capabilities) {
+                autoReturn: Bool = false, autoSend: Bool = false, askLanguage: String? = nil,
+                capabilities: [String]? = Mino.capabilities) {
         self.client = client
         self.displays = displays
         self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
@@ -138,6 +144,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
         self.confirmations = confirmations ? nil : false
         self.auto_return = autoReturn ? true : nil
         self.auto_send = autoReturn && autoSend ? true : nil
+        self.ask_language = askLanguage
         self.capabilities = capabilities
     }
 }
@@ -327,13 +334,18 @@ public struct AXElements: Codable, Equatable, Sendable {
     public var elements: [AXElementInfo]?
     public var truncated: Bool?
     public var unchanged: Bool?
-    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil) {
+    /// Every control of the app was read and none takes a password (those are
+    /// never listed). nil: one does, or not all could be read.
+    public var no_password: Bool?
+    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil,
+                noPassword: Bool = false) {
         self.table = table
         frame_seq = frameSeq
         self.frame = frame
         self.elements = elements
         self.truncated = truncated
         self.unchanged = unchanged
+        no_password = noPassword ? true : nil
     }
 }
 
@@ -368,10 +380,29 @@ public struct InputNack: Codable, Equatable, Sendable {
     public var scope: NackScope
     public var cmd_ids: [String]
     public var released: [String]
-    public init(scope: NackScope, cmdIDs: [String], released: [String]) {
+    /// What the user did (scope "user-input"), so a stopped task can say why.
+    /// Only the kind of input: never which key, never where.
+    public var cause: TakeoverCause?
+    public init(scope: NackScope, cmdIDs: [String], released: [String], cause: TakeoverCause? = nil) {
         self.scope = scope
         self.cmd_ids = cmdIDs
         self.released = released
+        self.cause = cause
+    }
+}
+
+/// The kind of input that made Mino hand back control.
+public enum TakeoverCause: String, Codable, Equatable, Sendable, CaseIterable {
+    case pointer, click, scroll, key
+
+    /// On the companion, in the user's words.
+    public var words: String {
+        switch self {
+        case .pointer: return "Stopped: you moved the mouse"
+        case .click: return "Stopped: you clicked"
+        case .scroll: return "Stopped: you scrolled"
+        case .key: return "Stopped: you pressed a key"
+        }
     }
 }
 
@@ -385,10 +416,13 @@ public struct InputTextAppend: Codable, Equatable, Sendable {
     /// The app's on-device transcript of a push to talk the brain could not
     /// transcribe: handled as speech (docs/PROTOCOL.md).
     public var spoken: Bool? = nil
-    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil) {
+    /// With `spoken`: the transcript answers this confirmation.
+    public var confirm_id: String? = nil
+    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil, confirmID: String? = nil) {
         self.text = text
         self.replay = replay
         self.spoken = spoken
+        self.confirm_id = confirmID
     }
 }
 
@@ -464,12 +498,17 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     /// Target-app capture: the number of the app's windows in the frame. A
     /// change (a dialog or sheet opened) always matters, however small.
     public var windows: Int?
+    /// Where the mouse pointer is, `[x, y]` in frame pixels. Nil when it is
+    /// outside the frame, or over something the frame does not show. The
+    /// pointer itself is never in the picture: drawn in, it covers what it
+    /// points at, and every move looks like a change on screen.
+    public var cursor: [Int]?
     /// When the pixels were captured (session clock, never after the frame's
     /// ts). The brain counts a frame captured after a command's `at` as
     /// showing it, even when the frame arrives before the acknowledgement.
     public var captured: Double?
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
-                windows: Int? = nil, captured: Double? = nil) {
+                windows: Int? = nil, cursor: [Int]? = nil, captured: Double? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -478,6 +517,7 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.changed_rect = changedRect
         self.region = region
         self.windows = windows
+        self.cursor = cursor
         self.captured = captured
     }
 }
@@ -500,6 +540,10 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     /// The brain takes `ax.elements` of the app in front while the whole
     /// screen is shared. Absent from older brains, which refuse them.
     public var screen_elements: Bool? = nil
+    /// The long edge frames may have for this brain's planner: more than the
+    /// usual 1280 px for a model that takes the detail. Absent from older
+    /// brains and for every other model.
+    public var frame_max_edge: Int? = nil
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {
@@ -600,11 +644,37 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
     public var cmd_id: String?
     public var summary: String
     public var countdown_s: Double
-    public init(confirmID: String, cmdID: String?, summary: String, countdown: Double) {
+    /// The step in plain words, for the pill and to ask out loud; nil from an older brain.
+    public var question: Question?
+    public init(confirmID: String, cmdID: String?, summary: String, countdown: Double, question: Question? = nil) {
         self.confirm_id = confirmID
         self.cmd_id = cmdID
         self.summary = summary
         self.countdown_s = countdown
+        self.question = question
+    }
+
+    public struct Question: Codable, Equatable, Sendable {
+        public var lang: String  // "en" or "hi"
+        public var text: String  // to show; Hindi in Latin letters
+        public var say: String  // to speak; Hindi in Devanagari, for a Hindi voice
+        public init(lang: String, text: String, say: String) {
+            self.lang = lang
+            self.text = text
+            self.say = say
+        }
+    }
+}
+
+/// What the user said to the open question. `unclear` leaves it open.
+public struct ConfirmHeard: Codable, Equatable, Sendable {
+    public var confirm_id: String
+    public var text: String
+    public var answer: String  // yes | no | unclear
+    public init(confirmID: String, text: String, answer: String) {
+        self.confirm_id = confirmID
+        self.text = text
+        self.answer = answer
     }
 }
 

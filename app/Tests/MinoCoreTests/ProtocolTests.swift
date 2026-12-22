@@ -44,6 +44,13 @@ import Testing
         let v = try JSONValue.from(nack)
         #expect(v["scope"]?.string == "escape")
         #expect(v["released"]?.array?.count == 2)
+        #expect(v["cause"] == nil)  // an older brain sees what it always saw
+        // Only the kind of input goes out, never which key or where.
+        let key = ObservedInput(kind: .keyDown, keyCode: 12, time: 0)
+        let taken = try JSONValue.from(InputNack(scope: .userInput, cmdIDs: [], released: [], cause: key.cause))
+        #expect(taken["cause"]?.string == "key")
+        #expect(ObservedInput(kind: .mouseMove, time: 0, x: 4, y: 5).cause == .pointer)
+        #expect(Set(TakeoverCause.allCases.map(\.words)).count == 4)
         let r = CommandResults(results: [CommandResult(cmdID: "c1", ok: false, at: 1.25, error: "stale_target")])
         let rv = try JSONValue.from(r)
         #expect(rv["results"]?.array?.first?["error"]?.string == "stale_target")

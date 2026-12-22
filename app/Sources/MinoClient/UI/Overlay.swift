@@ -65,6 +65,21 @@ struct OverlayRootView: View {
 
     func local(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x - origin.x, y: p.y - origin.y) }
 
+    /// The pill sits at the top of this box.
+    static let pillBox = CGSize(width: 620, height: 100)
+
+    /// Where that box is centred so the pill is under the body, moved in from
+    /// the sides, and above the body where there is no room under it.
+    static func pillCenter(body c: CGPoint, reach: CGFloat, pill: CGSize, screen: CGSize, margin: CGFloat = 8) -> CGPoint {
+        let half = pill.width / 2 + margin
+        let x = half * 2 < screen.width ? min(max(c.x, half), screen.width - half) : screen.width / 2
+        var top = c.y + Theme.Buddy.pillGap + reach + 2
+        if top + pill.height + margin > screen.height {  // above the tip, which is higher than the body
+            top = c.y - Theme.Buddy.tipToCenter.height * (reach / DropShape.radius + 1) - 12 - pill.height
+        }
+        return CGPoint(x: x, y: max(margin, top) + pillBox.height / 2)
+    }
+
     var body: some View {
         let pose = model.pose
         let tip = local(pose.tip)
@@ -95,9 +110,11 @@ struct OverlayRootView: View {
                     .position(local(r.point))
                     .allowsHitTesting(false)
             }
-            if model.visible && onThisScreen {
+            // A question shows even with the companion hidden: it needs an answer.
+            if (model.visible || model.confirm != nil) && onThisScreen {
                 BuddyView(state: model.state, micLevel: model.micLevel, time: pose.time, breath: pose.breath,
-                          burst: model.burstStart.map { pose.time - $0 }, mood: pose.mood, size: side)
+                          burst: model.burstStart.map { pose.time - $0 }, mood: pose.mood, ask: model.confirm?.phase ?? .buttons,
+                          size: side)
                     .scaleEffect(pose.scale, anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
                     .rotationEffect(.degrees(pose.tilt), anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
                     .position(x: tip.x + (14 - 3) * k + pose.shake, y: tip.y + (14 - 3) * k)
@@ -112,13 +129,15 @@ struct OverlayRootView: View {
                         .position(x: x, y: center.y)
                         .allowsHitTesting(false)
                 }
-                // Pill: centred on the body centre, its centre 22 pt + half height below it at 28 pt.
+                // Pill: centred on the body centre, 22 pt below it at 28 pt (a
+                // question hangs from the same line), and whole on the screen.
+                let pill = model.pillRect?.size ?? .zero
                 PillContent(model: model, time: pose.time)
                     .background(GeometryReader { g in
                         Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
                     })
-                    .frame(width: 600, height: 60)
-                    .position(x: center.x, y: center.y + Theme.Buddy.pillGap + reach + 15)
+                    .frame(width: Self.pillBox.width, height: Self.pillBox.height, alignment: .top)
+                    .position(Self.pillCenter(body: center, reach: reach, pill: pill, screen: size))
             }
         }
         .coordinateSpace(name: "overlay")
@@ -209,7 +228,8 @@ struct PillContent: View {
     var body: some View {
         Group {
             if let c = model.confirm {
-                ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil,
+                ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, question: c.question,
+                            phase: c.phase, heard: c.heard, micLevel: model.micLevel, hovering: c.hovering,
                             onApprove: { model.answerConfirm(true, source: $0) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
             } else if model.state != .idle && !model.labelText.isEmpty {
@@ -225,6 +245,13 @@ public final class OverlayController {
     public let model: BuddyModel
     /// The drawing layer: shapes, ink and the answer card (DrawOverlay.swift).
     public let drawing = DrawOverlayController()
+    /// The light at the screen's edges while a task runs (EdgeGlow.swift).
+    let edges = EdgeGlow()
+    /// Settings > General: "Glow around the screen while Mino works".
+    public var edgeGlow: Bool {
+        get { edges.enabled }
+        set { edges.enabled = newValue }
+    }
     var panels: [OverlayPanel] = []
     var timer: Timer?
     var observer: NSObjectProtocol?
@@ -234,6 +261,7 @@ public final class OverlayController {
     }
 
     public func show() {
+        edges.rebuild()  // first, so it is behind the others
         drawing.show()
         rebuild()
         timer?.invalidate()
@@ -244,6 +272,7 @@ public final class OverlayController {
             observer = NotificationCenter.default.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
             ) { [weak self] _ in
+                self?.edges.rebuild()
                 self?.drawing.rebuild()
                 self?.rebuild()
             }
@@ -256,16 +285,17 @@ public final class OverlayController {
         panels.forEach { $0.orderOut(nil) }
         OwnWindows.setTakingClicks([])
         drawing.hide()
+        edges.hide()
     }
 
-    /// Let the model see Mino: include the overlay in screen capture.
+    /// Show the overlay in the user's own screenshots and recordings. The
+    /// model's frames never hold it (OwnWindowFilter).
     public func setVisibleToCapture(_ on: Bool) {
         visibleToCapture = on
         panels.forEach { $0.sharingType = on ? .readOnly : .none }
     }
 
-    /// True when the user lets the model see Mino: then anything on the
-    /// pill can reach the model through a frame.
+    /// True when the user's screenshots and recordings show Mino.
     public private(set) var visibleToCapture = false
 
     /// Window numbers to exclude from capture by id (belt and braces).
@@ -292,6 +322,7 @@ public final class OverlayController {
         let pointer = Displays.pointer
         model.advance(pointer: pointer)
         drawing.step(pointer: pointer, now: model.pose.time)
+        edges.step(model, now: model.pose.time)
         // Clicks pass through except over a pill.
         let pill = model.pillRect?.insetBy(dx: -2, dy: -2)
         // The pill takes clicks once the pointer reaches it, so drive mode

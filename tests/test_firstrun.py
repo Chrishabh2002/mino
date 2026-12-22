@@ -154,6 +154,10 @@ def test_serve_without_key_says_who_should_supply_it(monkeypatch):
     _clear_keys(monkeypatch)
     monkeypatch.setenv("MINO_APP_KEYS", "")  # started by the app, nothing saved
     assert "not saved in Mino.app" in serve_notes(Config(provider="openrouter:x/y", decider="local"))[-1]
+    monkeypatch.setenv("MINO_APP_KEYS_REFUSED", "OPENROUTER_API_KEY")  # saved, but macOS did not give it
+    refused = serve_notes(Config(provider="openrouter:x/y", decider="local"))[-1]
+    assert "choose Always Allow" in refused and "not saved" not in refused
+    monkeypatch.delenv("MINO_APP_KEYS_REFUSED")
     monkeypatch.delenv("MINO_APP_KEYS")  # started by hand
     monkeypatch.setattr("sys.platform", "darwin")
     note = serve_notes(Config(provider="openrouter:x/y", decider="local"))[-1]

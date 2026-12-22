@@ -75,6 +75,16 @@ public struct ObservedInput: Equatable, Sendable {
     }
 
     public var isOurs: Bool { userData == Mino.eventTag }
+
+    /// What the user did, for a stopped task's reason.
+    public var cause: TakeoverCause {
+        switch kind {
+        case .keyDown, .keyUp, .flagsChanged: return .key
+        case .mouseDown, .mouseUp: return .click
+        case .scroll: return .scroll
+        case .mouseMove, .mouseDrag: return .pointer
+        }
+    }
 }
 
 /// Decides what user input means for a running agent (user priority rules).
@@ -200,40 +210,101 @@ public enum PointerTolerance: String, CaseIterable, Codable, Sendable {
     }
 }
 
+/// Brightness samples of one frame, `cols` x `rows` over the whole picture.
+/// Kept on this Mac only, to tell whether the place a click goes to still
+/// looks as it did in the picture the click was chosen from.
+public struct PictureSamples: Equatable, Sendable {
+    public var cols: Int
+    public var rows: Int
+    public var values: [UInt8]
+    public var width: Int
+    public var height: Int
+    public var display: DisplayGeometry
+
+    public init(cols: Int, rows: Int, values: [UInt8], width: Int, height: Int, display: DisplayGeometry) {
+        (self.cols, self.rows, self.values, self.width, self.height, self.display) = (cols, rows, values, width, height, display)
+    }
+
+    /// The share of samples within `radius` frame pixels of `point` that look
+    /// different in `other`; nil when the two show different areas.
+    public func difference(_ other: PictureSamples, around point: (x: Int, y: Int), radius: Int, level: Int = 12) -> Double? {
+        guard cols == other.cols, rows == other.rows, width == other.width, height == other.height, display == other.display,
+              width > 0, height > 0, values.count == cols * rows, other.values.count == values.count else { return nil }
+        func span(_ at: Int, _ size: Int, _ cells: Int) -> ClosedRange<Int>? {
+            let a = max(0, (at - radius) * cells / size), b = min(cells - 1, (at + radius) * cells / size)
+            return a <= b ? a...b : nil
+        }
+        guard let xs = span(point.x, width, cols), let ys = span(point.y, height, rows) else { return nil }
+        var changed = 0
+        for r in ys {
+            for c in xs where abs(Int(values[r * cols + c]) - Int(other.values[r * cols + c])) > level { changed += 1 }
+        }
+        return Double(changed) / Double(xs.count * ys.count)
+    }
+}
+
 /// Stale-target check (PROTOCOL.md "Ordering and freshness"): drop a command
-/// whose frame is older than `staleMs` when the screen changed since.
+/// whose frame is older than `staleMs` when its place on the screen changed
+/// since. A model takes seconds to answer, and something always moves
+/// meanwhile, if only a text cursor: so the place itself is compared, then
+/// and now, not the box around everything that changed anywhere.
 public struct FrameHistory: Sendable {
     public struct Entry: Equatable, Sendable {
         public var seq: UInt32
         public var ts: Double
         public var changedRect: [Int]?
+        public var samples: PictureSamples?
     }
 
     public var staleMs: Double
     public var capacity: Int
     public private(set) var entries: [Entry] = []
+    /// Where a command was last dropped, and the newest frame then.
+    private var dropped: (x: Int, y: Int, seq: UInt32)?
+
+    /// What lies under the pointer, and how much of it may differ: a text
+    /// cursor or a focus ring does, another control or a moved page does not.
+    static let near = (radius: 20, share: 0.15)
+    static let around = (radius: 48, share: 0.2)
 
     public init(staleMs: Double = 1500, capacity: Int = 64) {
         self.staleMs = staleMs
         self.capacity = capacity
     }
 
-    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?) {
-        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect))
+    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?, samples: PictureSamples? = nil) {
+        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, samples: samples))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
     public var latest: Entry? { entries.last }
 
+    /// `isStale` for a command about to run. A place that never stops moving
+    /// (a video, a carousel) is dropped once: chosen again from a newer
+    /// picture, it runs.
+    public mutating func drops(seq: UInt32?, now: Double, point: (x: Int, y: Int)) -> Bool {
+        let before = dropped
+        dropped = nil
+        guard isStale(seq: seq, now: now, point: point) else { return false }
+        if let before, let seq, seq >= before.seq, max(abs(before.x - point.x), abs(before.y - point.y)) <= Self.near.radius { return false }
+        dropped = (point.x, point.y, max(latest?.seq ?? 0, (seq ?? 0) &+ 1))
+        return true
+    }
+
     /// True when the command written against `seq` should be dropped. `point`
-    /// is the command's target in frame pixels; when given, only changes that
-    /// touch a small box around it count.
+    /// is the command's target in frame pixels; when given, only changes at
+    /// that place count.
     public func isStale(seq: UInt32?, now: Double, point: (x: Int, y: Int)? = nil, radius: Int = 48) -> Bool {
         guard let seq, let base = entries.first(where: { $0.seq == seq }) else { return false }
         guard (now - base.ts) * 1000 > staleMs else { return false }
         let later = entries.filter { $0.seq > seq }
-        guard !later.isEmpty else { return false }
+        guard let newest = later.last else { return false }
         guard let p = point else { return true }
+        if let then = base.samples, let nowShown = newest.samples,
+           let near = then.difference(nowShown, around: p, radius: Self.near.radius),
+           let around = then.difference(nowShown, around: p, radius: Self.around.radius) {
+            return near > Self.near.share || around > Self.around.share
+        }
         for e in later {
             guard let r = e.changedRect else { return true }  // unknown region: assume it changed
             if r.isEmpty { continue }  // heartbeat: nothing changed since the previous frame

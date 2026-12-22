@@ -92,8 +92,10 @@ import Testing
         #expect(BuddyView(state: .idle, mood: .music(3)).face?.eyes == .happy)
         #expect(BuddyView(state: .listening, mood: .asleep(3)).mood == .awake)
         #expect(BuddyView(state: .working, mood: .music(3)).mood == .awake)
-        // Amber and rose states keep their glyph.
-        for s in [BuddyState.waiting, .paused, .error] { #expect(BuddyView(state: s).face == nil) }
+        // Only an error has a glyph instead of a face.
+        #expect(BuddyView(state: .error).face == nil)
+        #expect(BuddyView(state: .paused).face?.eyes == .shut && BuddyView(state: .paused).face?.still == true)
+        #expect(BuddyView(state: .waiting).face?.asks == true)
     }
 
     /// The tip is the hotspot: the new outline still touches (3, 3), and no
